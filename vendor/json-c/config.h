@@ -11,6 +11,7 @@
 #define HAVE_DUPLOCALE 1
 #define HAVE_FCNTL_H 1
 #define HAVE_LIMITS_H 1
+#define HAVE_LOCALE_H 1
 #define HAVE_OPEN 1
 #define HAVE_REALLOC 1
 #define HAVE_SNPRINTF 1
