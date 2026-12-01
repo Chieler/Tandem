@@ -7858,11 +7858,37 @@ deft slowout 'cntctr call use "{\"tool\":\"slowin\"}"' '{"timeout":2}'
 t0=$SECONDS; out=$(use slowout); el=$((SECONDS - t0))
 same "a nested run inherits the outer deadline" "$(iserr "$out")" true
 [ "$el" -le 4 ] && ok_ || bad "nested slow tool took ${el}s, want <= 4"
+deft slow2 'sleep 10'
+deft expired_nest 'python3 - <<'\''PY'\''
+import socket
+s = socket.socket(fileno=3)
+s.sendall(b"{\"tool\":\"use\",\"args\":{\"tool\":\"slow2\",\"args\":{}}}\n{\"tool\":\"use\",\"args\":{\"tool\":\"slow2\",\"args\":{}}}\n")
+s.recv(4096)
+PY' '{"timeout":1}'
+t0=$SECONDS; out=$(use expired_nest); el=$((SECONDS - t0))
+same "expired nested deadline fails fast" "$(iserr "$out")" true
+[ "$el" -le 4 ] && ok_ || bad "expired nested deadline took ${el}s, want <= 4"
 deft kb10 'yes a | head -c 10000'
 deft flood 'python3 -c "import socket,time;s=socket.socket(fileno=3);[s.sendall(b\"{\\\"tool\\\":\\\"use\\\",\\\"args\\\":{\\\"tool\\\":\\\"kb10\\\",\\\"args\\\":{}}}\\n\") for _ in range(100)];time.sleep(20)"' '{"timeout":30}'
 out=$(use flood)
 check "unread composition replies are capped" "$(txt "$out")" "unread"
 same "cntctr survives the flood" "$(txt "$(use inner)")" inner-ok
+deft bigreq_queued 'python3 - <<'\''PY'\''
+import socket, time
+s = socket.socket(fileno=3)
+for _ in range(4):
+    s.sendall(b"{\"tool\":\"use\",\"args\":{\"tool\":\"kb10\",\"args\":{}}}\n")
+time.sleep(0.2)
+s.settimeout(1.5)
+try:
+    for _ in range(32):
+        s.sendall(b"a" * 65536)
+    print("never-closed")
+except OSError:
+    print("closed")
+PY' '{"timeout":3}'
+same "oversized request closes socket with queued replies" "$(txt "$(use bigreq_queued)")" closed
+check "mkdtemp failure reports error" "$(TMPDIR="$TMPD/no_such_dir" txt "$(TMPDIR="$TMPD/no_such_dir" use inner)")" "cannot create a temp dir"
 check "call outside a tool fails" "$("$BIN" call recall '{}' 2>&1)" "cntctr call works only inside a fleet tool"
 check "calls are logged as history" "$(sq "$CNTCTR_DB" "SELECT group_concat(title) FROM entries WHERE layer='history' AND title LIKE 'tool fails v0 fr %'")" "tool fails v0 fr fail"
 

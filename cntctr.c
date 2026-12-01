@@ -149,10 +149,12 @@ static int cloexec_pipe(int p[2]) {
 static pid_t start(const char **argv, int in, int out) {
     pid_t pid = fork();
     if (pid == 0) {
-        int null = open("/dev/null", O_RDWR);
-        dup2(in < 0 ? null : in, 0);
-        dup2(out < 0 ? null : out, 1);
-        dup2(out < 0 ? null : out, 2);
+        int null = (in < 0 || out < 0) ? open("/dev/null", O_RDWR) : -1;
+        if ((in < 0 || out < 0) && null < 0) _exit(127);
+        if (dup2(in < 0 ? null : in, 0) < 0 ||
+            dup2(out < 0 ? null : out, 1) < 0 ||
+            dup2(out < 0 ? null : out, 2) < 0) _exit(127);
+        if (null > 2) close(null);
         execvp(argv[0], (char *const *)argv);
         _exit(127);
     }
@@ -2484,7 +2486,10 @@ static int mail_waiting(const char *pane, const char *name) {
 static char *announce(sqlite3 *db, const char *scope, const char *sender, const char *text, const char *skip_pane, int urgent) {
     struct project q;
     char *panes, *posted = strdup("\n");   /* "\n" then "<key>\n" per board written, for scope NULL */
-    if (scope && kb_post(db, scope, sender, text) != 0) return fmt("post failed: %s", sqlite3_errmsg(db));
+    if (scope && kb_post(db, scope, sender, text) != 0) {
+        free(posted);
+        return fmt("post failed: %s", sqlite3_errmsg(db));
+    }
     if (!scope) {   /* projects with tools, even with no live pane; the panes' own projects follow below */
         char *save, *t, *keys = kb_tool_projects(db);
         for (char *k = strtok_r(keys, "\n", &save); k; k = strtok_r(NULL, "\n", &save)) {
@@ -2839,7 +2844,8 @@ static regex_t name_re;   /* a fleet tool's name; compiled in main */
 
 /* Whether `cmd` is an executable file in a PATH directory. */
 static int on_path(const char *cmd) {
-    char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = NULL, *f;
+    const char *path = getenv("PATH");
+    char *dirs = strdup(path ? path : ""), *save = NULL, *f;
     int found = 0;
     for (char *d = strtok_r(dirs, ":", &save); d && !found; d = strtok_r(NULL, ":", &save)) {
         struct stat sb;

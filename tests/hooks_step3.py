@@ -204,12 +204,59 @@ before = listing(home)
 r = run(home, exe, 'install', 'nobody')
 check('U28 unknown harness refused', r.returncode != 0 and listing(home) == before)
 
-# a binary that is not named cntctr cannot make entries that remove would recognise
+# a binary that is not named cntctr or cntctr-<version> cannot make entries that remove would recognise
 home, exe = new_home()
 other = home / 'not-cntctr'
 shutil.copy2(binary, other)
 r = subprocess.run([other, 'hooks', 'install', 'claude'], env=env_for(home), capture_output=True, text=True, timeout=20)
 check('U28 binary not named cntctr is refused', r.returncode != 0 and not (home / HARNESS['claude'][0]).exists())
+
+# versioned binary cntctr-0.6.0 works for install/status/remove and interoperates with unversioned cntctr
+home, exe = new_home()
+vexe = home / 'bin' / 'cntctr-0.6.0'
+shutil.copy2(binary, vexe)
+r = run(home, str(vexe), 'install', 'claude')
+check('U28 versioned binary install exits 0', r.returncode == 0)
+data = json.loads((home / HARNESS['claude'][0]).read_text()) if (home / HARNESS['claude'][0]).exists() else {}
+check('U28 versioned binary adds entries', sorted(ours(data, 'claude', str(vexe))) == sorted(HARNESS['claude'][1]))
+r = run(home, str(vexe), 'status')
+check('U28 versioned binary status sees installed yes and this binary', 'installed yes' in r.stdout and 'this binary' in r.stdout)
+r = run(home, exe, 'remove', 'claude')
+data = json.loads((home / HARNESS['claude'][0]).read_text()) if (home / HARNESS['claude'][0]).exists() else {}
+check('U28 unversioned remove recognises versioned entries', r.returncode == 0 and ours(data, 'claude', str(vexe)) == [])
+run(home, exe, 'install', 'claude')
+r = run(home, str(vexe), 'remove', 'claude')
+data = json.loads((home / HARNESS['claude'][0]).read_text()) if (home / HARNESS['claude'][0]).exists() else {}
+check('U28 versioned remove recognises unversioned entries', r.returncode == 0 and ours(data, 'claude', exe) == [])
+
+# write_atomic must not unlink an existing tmp file if O_EXCL fails with EEXIST
+home, exe = new_home()
+path = home / HARNESS['claude'][0]
+path.parent.mkdir(parents=True)
+path.write_text('{}')
+p = subprocess.Popen([exe, 'hooks', 'install', 'claude'], env=env_for(home, {'CNTCTR_HOOKS_PAUSE_MS': '500'}),
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+seen = threading.Event()
+def watch_eexist():
+    for line in p.stderr:
+        if 'paused' in line:
+            seen.set()
+            break
+threading.Thread(target=watch_eexist, daemon=True).start()
+pre = pathlib.Path(f'{path}.cntctr-tmp.{p.pid}')
+if seen.wait(10):
+    pre.write_text('keep-me')
+else:
+    p.kill()
+p.communicate(timeout=20)
+check('U28 write_atomic EEXIST preserves pre-existing tmp file', p.returncode != 0 and pre.exists() and pre.read_text() == 'keep-me')
+
+# long HOME paths exceeding PATH_MAX fail clearly instead of truncating
+long_home = '/' + 'a' * 5000
+for args, label in ((('install', 'claude'), 'install'), (('remove', 'claude'), 'remove'), (('status',), 'status')):
+    r = subprocess.run([exe, 'hooks', *args], env={**os.environ, 'HOME': long_home, 'CNTCTR_DB': str(home / 'kb.db')},
+                       capture_output=True, text=True, timeout=20)
+    check(f'U28 long HOME {label} fails clearly', r.returncode != 0 and 'path too long' in r.stderr)
 
 # status: installed, seen running, binary path, whether it is this binary
 home, exe = new_home()

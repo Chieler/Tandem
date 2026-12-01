@@ -41,7 +41,13 @@ static char *fmt(const char *f, ...) {
 struct buf { char *p; size_t len, cap; };
 
 static void put(struct buf *b, const char *s, size_t n) {
-    if (b->len + n + 1 > b->cap) b->p = realloc(b->p, b->cap = (b->len + n + 1) * 2);
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = (b->len + n + 1) * 2;
+        char *p = realloc(b->p, cap);
+        if (!p) abort();
+        b->p = p;
+        b->cap = cap;
+    }
     memcpy(b->p + b->len, s, n);
     b->p[b->len += n] = '\0';
 }
@@ -102,7 +108,8 @@ static int rm_rf(const char *path) {
 
 /* Absolute path of executable `cmd` found on PATH (caller frees), or NULL. */
 static char *which(const char *cmd) {
-    char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = NULL, *found = NULL;
+    const char *path = getenv("PATH");
+    char *dirs = strdup(path ? path : ""), *save = NULL, *found = NULL;
     for (char *d = strtok_r(dirs, ":", &save); d && !found; d = strtok_r(NULL, ":", &save)) {
         char *f = fmt("%s/%s", d, cmd);
         struct stat sb;
@@ -211,7 +218,8 @@ static char **sandbox_argv(const struct fleet_run *r, const char *sbx, const cha
         v[n++] = strdup("--bind"), v[n++] = strdup(root), v[n++] = strdup(root);
         /* the canonical .git is bound read-only when it lies in the root; outside it is read-only already */
         const char *g = gitreal ? gitreal : git;
-        if (lstat(g, &sb) == 0 && strncmp(g, root, strlen(root)) == 0 && g[strlen(root)] == '/')
+        size_t rl = strlen(root);
+        if (lstat(g, &sb) == 0 && strncmp(g, root, rl) == 0 && (root[rl - 1] == '/' || g[rl] == '/'))
             v[n++] = strdup("--ro-bind"), v[n++] = strdup(g), v[n++] = strdup(g);
         v[n++] = strdup("--bind"), v[n++] = strdup(tmp), v[n++] = strdup(tmp);
         v[n++] = strdup("--bind"), v[n++] = strdup(cache), v[n++] = strdup(cache);
@@ -377,6 +385,13 @@ static void child(char **argv, char **envp, const char *root, int in, int out, i
     _exit(127);
 }
 
+static void kill_child(pid_t pid) {
+    if (killpg(pid, SIGKILL) < 0 && errno == ESRCH) {
+        kill(pid, SIGKILL);
+        killpg(pid, SIGKILL);   /* in case pid called setsid() and forked between the first killpg and kill */
+    }
+}
+
 int fleet_run(const struct fleet_run *r, char **out) {
     char *root = canon(r->root), *tmp = NULL, *cache = NULL, *tool = NULL;
     char **argv = NULL, **envp = NULL;
@@ -404,11 +419,13 @@ int fleet_run(const struct fleet_run *r, char **out) {
         return 1;
     }
 
-    const char *base = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *env_tmp = getenv("TMPDIR");
+    const char *base = env_tmp && *env_tmp ? env_tmp : "/tmp";
     char *tmpl = fmt("%s/cntctr-tool.XXXXXX", base);
     if (!mkdtemp(tmpl)) {
         *out = fmt("cannot create a temp dir under %s: %s", base, strerror(errno));
         free(tmpl);
+        free(sbx);
         free(root);
         return 1;
     }
@@ -497,7 +514,7 @@ int fleet_run(const struct fleet_run *r, char **out) {
         ocap |= drain(&rout, &obuf, OUT_CAP);
         drain_tail(&rerr, &ebuf);
         if (sock >= 0) {
-            drain(&sock, &req, LINE_CAP);
+            int rcap = drain(&sock, &req, LINE_CAP);
             serve_lines(r, &req, &sout);   /* complete lines first; an incomplete oversized one is never run */
             if (sout.len - soff > OUT_CAP) {   /* the tool is not reading its replies */
                 scap = 1;
@@ -513,7 +530,7 @@ int fleet_run(const struct fleet_run *r, char **out) {
                 }
             }
             if (soff == sout.len) sout.len = soff = 0;
-            if (req.len >= LINE_CAP && sout.len == 0) close_fd(&sock);
+            if (rcap || req.len >= LINE_CAP) close_fd(&sock);
         }
         if (ocap) break;
         siginfo_t si = {0};
@@ -523,7 +540,7 @@ int fleet_run(const struct fleet_run *r, char **out) {
         ocap |= drain(&rout, &obuf, OUT_CAP);
         drain_tail(&rerr, &ebuf);
     }
-    killpg(pid, SIGKILL);
+    kill_child(pid);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     pid = -1;
     close_fd(&win), close_fd(&rout), close_fd(&rerr), close_fd(&sock);
@@ -570,8 +587,8 @@ int fleet_run(const struct fleet_run *r, char **out) {
 
 done:
     if (pid > 0) {
-        killpg(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        kill_child(pid);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     }
     int *fds[] = {&pin[0], &pin[1], &pout[0], &pout[1], &perr[0], &perr[1], &sv[0], &sv[1]};
     for (int i = 0; i < 8; i++) close_fd(fds[i]);

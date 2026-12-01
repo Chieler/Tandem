@@ -112,7 +112,19 @@ static char *command_for(const char *self, const char *harness, const char *even
     return out;
 }
 
-/* 1 when cmd is exactly `<absolute path ending in /cntctr> hook <harness> <event>`; the path goes to path[PATH_MAX]. */
+/* 1 when `path` is an absolute path ending in `/cntctr` or `/cntctr-<version>`. */
+static int is_cntctr_bin(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : "";
+    if (!strcmp(base, "cntctr")) return 1;
+    if (strncmp(base, "cntctr-", 7) || !isdigit((unsigned char)base[7])) return 0;
+    for (const char *p = base + 7; *p; p++)
+        if (!isalnum((unsigned char)*p) && !strchr("._+-", *p)) return 0;
+    return 1;
+}
+
+/* 1 when cmd is exactly `<absolute path to cntctr or cntctr-<version>> hook <harness> <event>`; the path goes to path[PATH_MAX]. */
 static int parse_cmd(const char *cmd, const char *harness, const char *event, char *path) {
     size_t n = 0;
     const char *p = cmd;
@@ -129,7 +141,7 @@ static int parse_cmd(const char *cmd, const char *harness, const char *event, ch
     path[n] = 0;
     char want[128];
     snprintf(want, sizeof want, " hook %s %s", harness, event);
-    return closed && n >= 8 && path[0] == '/' && !strcmp(path + n - 7, "/cntctr") && !strcmp(p, want);
+    return closed && is_cntctr_bin(path) && !strcmp(p, want);
 }
 
 /* 0 read, 1 missing, -1 error */
@@ -140,7 +152,12 @@ static int read_file(const char *path, char **data, size_t *len) {
     char *buf = malloc(cap);
     while (buf && (got = fread(buf + n, 1, cap - n, f)) > 0) {
         n += got;
-        if (n == cap) { if (cap >= (size_t)8 << 20) { n = 0; free(buf); buf = NULL; break; } buf = realloc(buf, cap *= 2); }
+        if (n == cap) {
+            if (cap >= (size_t)8 << 20) { n = 0; free(buf); buf = NULL; break; }
+            char *next = realloc(buf, cap *= 2);
+            if (!next) { free(buf); buf = NULL; break; }
+            buf = next;
+        }
     }
     int bad = ferror(f) || !buf;
     fclose(f);
@@ -299,7 +316,7 @@ static int write_atomic(const char *target, const char *orig, size_t orig_n, int
     if (!same) { fprintf(stderr, "%s changed while cntctr was working; not overwritten, run the command again\n", target); return 1; }
     struct stat sb;
     mode_t mode = existed && stat(target, &sb) == 0 ? sb.st_mode & 07777 : 0600;
-    char tmp[PATH_MAX + 32];
+    char tmp[PATH_MAX + 64];
     if (!existed) { snprintf(tmp, sizeof tmp, "%s", target); mkdirs(tmp); }
     if (existed && backup) {
         snprintf(tmp, sizeof tmp, "%s.cntctr-backup", target);
@@ -311,11 +328,24 @@ static int write_atomic(const char *target, const char *orig, size_t orig_n, int
     }
     snprintf(tmp, sizeof tmp, "%s.cntctr-tmp.%ld", target, (long)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0 || write_all(fd, text, strlen(text)) || fsync(fd) || fchmod(fd, mode) || close(fd) || rename(tmp, target)) {
+    if (fd < 0) {
         fprintf(stderr, "cannot write %s: %s\n", target, strerror(errno));
-        if (fd >= 0) close(fd);
+        return 1;
+    }
+    int bad = write_all(fd, text, strlen(text)) || fsync(fd) || fchmod(fd, mode);
+    if (close(fd) || bad || rename(tmp, target)) {
+        fprintf(stderr, "cannot write %s: %s\n", target, strerror(errno));
         unlink(tmp);
         return 1;
+    }
+    return 0;
+}
+
+static int target_path(char *path, size_t cap, const char *home, const char *rel) {
+    int n = snprintf(path, cap, "%s/%s", home, rel);
+    if (n < 0 || (size_t)n >= cap) {
+        fprintf(stderr, "path too long: %s/%s\n", home, rel);
+        return -1;
     }
     return 0;
 }
@@ -334,7 +364,7 @@ static void print_by_hand(const struct target *t, const char *self, int install)
 
 static int edit(const struct target *t, const char *home, const char *self, int install) {
     char path[PATH_MAX], real[PATH_MAX];
-    snprintf(path, sizeof path, "%s/%s", home, t->rel);
+    if (target_path(path, sizeof path, home, t->rel) < 0) return 1;
     const char *target = realpath(path, real) ? real : path;   /* a symlinked file is edited in place */
     char *data = NULL;
     size_t n = 0;
@@ -369,10 +399,10 @@ static int edit(const struct target *t, const char *home, const char *self, int 
     return rc;
 }
 
-static void status_one(const struct target *t, const char *home, const char *self, int (*seen)(const char *harness)) {
+static int status_one(const struct target *t, const char *home, const char *self, int (*seen)(const char *harness)) {
     char path[PATH_MAX], *data = NULL;
     size_t n = 0;
-    snprintf(path, sizeof path, "%s/%s", home, t->rel);
+    if (target_path(path, sizeof path, home, t->rel) < 0) return 1;
     int st = read_file(path, &data, &n);
     struct sweep s = {.t = t, .mode = SWEEP_STATUS, .self = self};
     json_object *root = st == 0 ? parse_strict(data, n) : NULL;
@@ -394,6 +424,7 @@ static void status_one(const struct target *t, const char *home, const char *sel
     }
     if (root) json_object_put(root);
     free(data);
+    return 0;
 }
 
 int hooks_admin(int argc, char **argv, int (*seen)(const char *harness)) {
@@ -405,15 +436,15 @@ int hooks_admin(int argc, char **argv, int (*seen)(const char *harness)) {
     char self[PATH_MAX] = "";
     int have_self = self_path(self);
     if (status) {
-        for (size_t i = 0; i < sizeof TARGETS / sizeof *TARGETS; i++) status_one(&TARGETS[i], home, have_self ? self : "", seen);
-        return 0;
+        int rc = 0;
+        for (size_t i = 0; i < sizeof TARGETS / sizeof *TARGETS; i++) rc |= status_one(&TARGETS[i], home, have_self ? self : "", seen);
+        return rc;
     }
     const struct target *t = NULL;
     for (size_t i = 0; i < sizeof TARGETS / sizeof *TARGETS; i++) if (!strcmp(TARGETS[i].name, harness)) t = &TARGETS[i];
     if (!t || argc != 4) { fprintf(stderr, "usage: cntctr hooks install|remove claude|agy|codex\n"); return 2; }
-    size_t n = strlen(self);
-    if (install && (!have_self || n < 8 || strcmp(self + n - 7, "/cntctr"))) {
-        fprintf(stderr, "cntctr hooks install: the running binary (%s) must be named cntctr, or remove could not recognise its entries\n", have_self ? self : "unknown path");
+    if (install && (!have_self || !is_cntctr_bin(self))) {
+        fprintf(stderr, "cntctr hooks install: the running binary (%s) must be named cntctr or cntctr-<version>, or remove could not recognise its entries\n", have_self ? self : "unknown path");
         return 1;
     }
     int rc = edit(t, home, self, install);
