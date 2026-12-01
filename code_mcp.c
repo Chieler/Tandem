@@ -429,22 +429,32 @@ static char *resolve_executable(const char *cmd, const char *path_env, char **er
 static void reap_child_process(pid_t pid, int graceful_ms) {
     if (pid <= 0) return;
     int st = 0;
+    int leader_reaped = 0;
     pid_t wr = waitpid(pid, &st, WNOHANG);
-    if (wr == pid || (wr < 0 && errno == ECHILD)) return;
+    if (wr == pid || (wr < 0 && errno == ECHILD)) leader_reaped = 1;
 
-    (void)kill(-pid, SIGTERM);
-    (void)kill(pid, SIGTERM);
+    /* Always signal the process group (-pid) even if the leader already exited,
+     * so grandchildren in the group cannot survive restarts, crashes, or probes. */
+    int grp_alive = (kill(-pid, SIGTERM) == 0);
+    if (!leader_reaped) (void)kill(pid, SIGTERM);
 
-    long long dl = mono_ms() + (graceful_ms > 0 ? graceful_ms : 50);
-    while (mono_ms() < dl) {
-        wr = waitpid(pid, &st, WNOHANG);
-        if (wr == pid || (wr < 0 && errno == ECHILD)) return;
-        msleep_ms(10);
+    if (!leader_reaped || grp_alive) {
+        long long dl = mono_ms() + (graceful_ms > 0 ? graceful_ms : 50);
+        while (mono_ms() < dl) {
+            if (!leader_reaped) {
+                wr = waitpid(pid, &st, WNOHANG);
+                if (wr == pid || (wr < 0 && errno == ECHILD)) leader_reaped = 1;
+            }
+            if (leader_reaped && kill(-pid, 0) < 0 && errno == ESRCH) return;
+            msleep_ms(10);
+        }
     }
 
     (void)kill(-pid, SIGKILL);
-    (void)kill(pid, SIGKILL);
-    while ((wr = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    if (!leader_reaped) {
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 struct spawned_proc {
@@ -879,29 +889,59 @@ static void unwrap_mcp_call_response(json_object *msg, enum code_call_status *st
     json_object *jcont = NULL;
     if (json_object_object_get_ex(jres, "content", &jcont) &&
         jcont && json_object_is_type(jcont, json_type_array) && json_object_array_length(jcont) > 0) {
-        json_object *c0 = json_object_array_get_idx(jcont, 0);
-        json_object *jtype = NULL, *jtext = NULL;
-        if (c0 && json_object_is_type(c0, json_type_object) &&
-            json_object_object_get_ex(c0, "type", &jtype) && jtype &&
-            json_object_is_type(jtype, json_type_string) &&
-            strcmp(json_object_get_string(jtype), "text") == 0 &&
-            json_object_object_get_ex(c0, "text", &jtext) && jtext &&
-            json_object_is_type(jtext, json_type_string)) {
-            const char *txt = json_object_get_string(jtext);
+        size_t n = json_object_array_length(jcont);
+        int all_text = 1;
+        size_t total_len = 0;
+        for (size_t i = 0; i < n; i++) {
+            json_object *ci = json_object_array_get_idx(jcont, i);
+            json_object *jtype = NULL, *jtext = NULL;
+            if (!ci || !json_object_is_type(ci, json_type_object) ||
+                !json_object_object_get_ex(ci, "type", &jtype) || !jtype ||
+                !json_object_is_type(jtype, json_type_string) ||
+                strcmp(json_object_get_string(jtype), "text") != 0 ||
+                !json_object_object_get_ex(ci, "text", &jtext) || !jtext ||
+                !json_object_is_type(jtext, json_type_string)) {
+                all_text = 0;
+                break;
+            }
             size_t tlen = (size_t)json_object_get_string_len(jtext);
-            *payload_out = malloc(tlen + 1);
-            if (!*payload_out) abort();
-            memcpy(*payload_out, txt, tlen);
-            (*payload_out)[tlen] = '\0';
+            if (i > 0) {
+                if (total_len > SIZE_MAX - 1) abort();
+                total_len += 1;
+            }
+            if (tlen > SIZE_MAX - total_len - 1) abort();
+            total_len += tlen;
+        }
+        if (all_text) {
+            char *buf = malloc(total_len + 1);
+            if (!buf) abort();
+            size_t off = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (i > 0) buf[off++] = '\n';
+                json_object *ci = json_object_array_get_idx(jcont, i);
+                json_object *jtext = NULL;
+                json_object_object_get_ex(ci, "text", &jtext);
+                const char *txt = json_object_get_string(jtext);
+                size_t tlen = (size_t)json_object_get_string_len(jtext);
+                if (tlen > 0) memcpy(buf + off, txt, tlen);
+                off += tlen;
+            }
+            buf[off] = '\0';
+            *payload_out = buf;
             if (is_err) {
                 *status_out = CODE_CALL_ERROR;
                 *is_json_out = 0;
             } else {
                 *status_out = CODE_CALL_OK;
-                *is_json_out = is_valid_json_text(*payload_out, tlen);
+                *is_json_out = is_valid_json_text(*payload_out, off);
             }
             return;
         }
+        const char *cs = json_object_to_json_string_ext(jcont, JSON_C_TO_STRING_PLAIN);
+        *status_out = is_err ? CODE_CALL_ERROR : CODE_CALL_OK;
+        *payload_out = strdup(cs ? cs : (is_err ? "tool returned isError" : "[]"));
+        *is_json_out = is_err ? 0 : 1;
+        return;
     }
 
     const char *s = json_object_to_json_string_ext(jres, JSON_C_TO_STRING_PLAIN);
@@ -1342,6 +1382,7 @@ struct mcp_instance {
     /* Protected by pool->mu: */
     int refcount;
     enum inst_state state;
+    int retired;
     int inflight_calls;
     int ctrl_busy;
     long long last_used_mono_ms;
@@ -1400,11 +1441,14 @@ struct code_pool {
 
     pthread_mutex_t mu;
     pthread_cond_t intake_cv;
+    pthread_cond_t retire_cv;
     int shutting_down;
+    int retiring_joins;
 
     size_t queued_reply_bytes;
 
     struct mcp_instance *instances;
+    struct mcp_instance *retired;
     struct crash_record *crashes;
 
     struct call_job *intake_head;
@@ -1570,9 +1614,45 @@ static void inst_record_seen_project(struct mcp_instance *inst, const char *proj
     pthread_mutex_unlock(&inst->mu);
 }
 
+static void ctrl_fail_item(struct code_pool *p, struct ctrl_item *it, const char *reason) {
+    if (!it) return;
+    switch (it->kind) {
+        case CTRL_CALL:
+            if (it->call) finish_call_job(p, it->call, CODE_CALL_ERROR, reason, 0, NULL);
+            break;
+        case CTRL_DISCOVER:
+            if (it->disc) {
+                pthread_mutex_lock(&it->disc->mu);
+                it->disc->rc = -1;
+                it->disc->err = strdup(reason);
+                it->disc->done = 1;
+                pthread_cond_broadcast(&it->disc->cv);
+                pthread_mutex_unlock(&it->disc->mu);
+            }
+            break;
+        case CTRL_STOP:
+            if (it->stop) {
+                pthread_mutex_lock(&it->stop->mu);
+                it->stop->done = 1;
+                pthread_cond_broadcast(&it->stop->cv);
+                pthread_mutex_unlock(&it->stop->mu);
+            }
+            break;
+        case CTRL_REFRESH:
+        case CTRL_REAP:
+            break;
+    }
+    free(it);
+}
+
 static void inst_enqueue_ctrl(struct mcp_instance *inst, struct ctrl_item *it) {
     it->next = NULL;
     pthread_mutex_lock(&inst->mu);
+    if (inst->ctrl_exit && it->kind != CTRL_STOP) {
+        pthread_mutex_unlock(&inst->mu);
+        ctrl_fail_item(inst->pool, it, "server stopped");
+        return;
+    }
     if (it->kind == CTRL_REFRESH) {
         inst->refresh_dirty = 1;
         if (inst->refresh_queued) {
@@ -1706,51 +1786,147 @@ static int inst_ensure_ctrl_thread_locked(struct code_pool *p, struct mcp_instan
     return 0;
 }
 
-/* Lookup or create instance for (srv->reg_id, owner_project). Returns refcounted inst (caller unrefs). */
-static struct mcp_instance *pool_get_or_create_inst(struct code_pool *p, const struct code_server_row *srv,
-                                                    const char *owner_project) {
+/* Move inst from p->instances to p->retired (transferring list ref). Caller holds p->mu. */
+static void pool_retire_inst_locked(struct code_pool *p, struct mcp_instance *inst) {
+    if (inst->retired) return;
+    inst->retired = 1;
+    struct mcp_instance **pp = &p->instances;
+    while (*pp) {
+        if (*pp == inst) {
+            *pp = inst->next;
+            inst->next = p->retired;
+            p->retired = inst;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+/* Mark inst retiring and wake its control/reader threads. Caller holds p->mu (not inst->mu). */
+static void inst_begin_retire_locked(struct code_pool *p, struct mcp_instance *inst) {
+    if (inst->state != INST_DOWN) inst->state = INST_STOPPING;
+    pool_retire_inst_locked(p, inst);
+    pthread_mutex_lock(&inst->mu);
+    inst->ctrl_exit = 1;
+    inst->stopping = 1;
+    pthread_cond_broadcast(&inst->ctrl_wait_cv);
+    pthread_cond_broadcast(&inst->ctrl_cv);
+    if (inst->stop_pipe[1] >= 0) {
+        char b = 'q';
+        ssize_t n = write(inst->stop_pipe[1], &b, 1);
+        (void)n;
+    }
+    pthread_mutex_unlock(&inst->mu);
+}
+
+/* Join exited/retiring control threads and drop their list references. Must NOT hold p->mu or inst->mu. */
+static void pool_reap_retired(struct code_pool *p) {
+    if (!p) return;
+    pthread_t self = pthread_self();
+    for (;;) {
+        struct mcp_instance *inst = NULL;
+        pthread_t ctid;
+        int do_join = 0;
+
+        pthread_mutex_lock(&p->mu);
+        struct mcp_instance **pp = &p->retired;
+        while (*pp) {
+            struct mcp_instance *it = *pp;
+            pthread_mutex_lock(&it->mu);
+            int can_reap = it->ctrl_exit && (!it->ctrl_joinable || !pthread_equal(it->ctrl_tid, self));
+            if (can_reap) {
+                ctid = it->ctrl_tid;
+                do_join = it->ctrl_joinable;
+                it->ctrl_joinable = 0;
+                *pp = it->next;
+                it->next = NULL;
+                inst = it;
+                pthread_mutex_unlock(&it->mu);
+                p->retiring_joins++;
+                break;
+            }
+            pthread_mutex_unlock(&it->mu);
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&p->mu);
+
+        if (!inst) break;
+        if (do_join) pthread_join(ctid, NULL);
+        inst_unref(p, inst);
+
+        pthread_mutex_lock(&p->mu);
+        if (p->retiring_joins > 0) p->retiring_joins--;
+        if (p->retiring_joins == 0) pthread_cond_broadcast(&p->retire_cv);
+        pthread_mutex_unlock(&p->mu);
+    }
+}
+
+static void pool_wait_retiring_joins(struct code_pool *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    while (p->retiring_joins > 0) {
+        pthread_cond_wait(&p->retire_cv, &p->mu);
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+/* Lookup or create instance for (srv->reg_id, owner_project) and atomically enqueue ctrl_item.
+ * Takes ownership of it on success (0); leaves it untouched on failure (-1). */
+static int pool_enqueue_inst_work(struct code_pool *p, const struct code_server_row *srv,
+                                  const char *owner_project, struct ctrl_item *it) {
+    it->next = NULL;
     pthread_mutex_lock(&p->mu);
     if (p->shutting_down) {
         pthread_mutex_unlock(&p->mu);
-        return NULL;
+        return -1;
     }
-    for (struct mcp_instance *it = p->instances; it; it = it->next) {
-        if (strcmp(it->srv.reg_id, srv->reg_id) == 0 && strcmp(it->owner_project, owner_project) == 0) {
-            it->refcount++;
-            if (inst_ensure_ctrl_thread_locked(p, it) != 0) {
-                it->refcount--;
-                pthread_mutex_unlock(&p->mu);
-                return NULL;
-            }
-            pthread_mutex_unlock(&p->mu);
-            return it;
+    struct mcp_instance *inst = NULL;
+    for (struct mcp_instance *cur = p->instances; cur; cur = cur->next) {
+        if (!cur->retired && strcmp(cur->srv.reg_id, srv->reg_id) == 0 &&
+            strcmp(cur->owner_project, owner_project) == 0) {
+            inst = cur;
+            break;
         }
     }
-    struct mcp_instance *inst = calloc(1, sizeof *inst);
-    if (!inst) abort();
-    inst->pool = p;
-    server_row_copy(&inst->srv, srv);
-    snprintf(inst->owner_project, sizeof inst->owner_project, "%s", owner_project ? owner_project : "");
-    inst->refcount = 2; /* 1 for pool->instances + 1 for caller */
-    inst->state = INST_DOWN;
-    inst->pid = -1;
-    inst->stdin_fd = inst->stdout_fd = inst->stderr_fd = -1;
-    inst->stop_pipe[0] = inst->stop_pipe[1] = -1;
-    inst->next_rpc_id = 1;
-    pthread_mutex_init(&inst->mu, NULL);
-    cond_init_mono(&inst->ctrl_cv);
-    cond_init_mono(&inst->ctrl_wait_cv);
-
-    inst->next = p->instances;
-    p->instances = inst;
-    if (inst_ensure_ctrl_thread_locked(p, inst) != 0) {
-        /* Leave in list with refcount 1; caller fails. */
-        inst->refcount--;
-        pthread_mutex_unlock(&p->mu);
-        return NULL;
+    int created = 0;
+    if (!inst) {
+        inst = calloc(1, sizeof *inst);
+        if (!inst) abort();
+        inst->pool = p;
+        server_row_copy(&inst->srv, srv);
+        snprintf(inst->owner_project, sizeof inst->owner_project, "%s", owner_project ? owner_project : "");
+        inst->refcount = 1; /* for p->instances */
+        inst->state = INST_DOWN;
+        inst->pid = -1;
+        inst->stdin_fd = inst->stdout_fd = inst->stderr_fd = -1;
+        inst->stop_pipe[0] = inst->stop_pipe[1] = -1;
+        inst->next_rpc_id = 1;
+        pthread_mutex_init(&inst->mu, NULL);
+        cond_init_mono(&inst->ctrl_cv);
+        cond_init_mono(&inst->ctrl_wait_cv);
+        inst->next = p->instances;
+        p->instances = inst;
+        created = 1;
     }
+    if (inst_ensure_ctrl_thread_locked(p, inst) != 0) {
+        if (created) {
+            p->instances = inst->next;
+            inst->next = NULL;
+            pthread_mutex_unlock(&p->mu);
+            inst_destroy(inst);
+            return -1;
+        }
+        pthread_mutex_unlock(&p->mu);
+        return -1;
+    }
+    pthread_mutex_lock(&inst->mu);
+    if (inst->ctrl_tail) inst->ctrl_tail->next = it;
+    else inst->ctrl_head = it;
+    inst->ctrl_tail = it;
+    pthread_cond_broadcast(&inst->ctrl_cv);
+    pthread_mutex_unlock(&inst->mu);
     pthread_mutex_unlock(&p->mu);
-    return inst;
+    return 0;
 }
 
 /* ---- Child process teardown (called ONLY on inst->ctrl_thread!) ---- */
@@ -1833,38 +2009,42 @@ static void inst_teardown_proc(struct code_pool *p, struct mcp_instance *inst, i
     }
 }
 
-/* Synchronous stop of an instance from any external thread (LRU eviction, idle tick, restart, reload). */
+/* Synchronous stop & retirement of an instance from any external thread (LRU eviction, idle tick, restart, reload). */
 static void inst_stop_sync(struct code_pool *p, struct mcp_instance *inst) {
     struct stop_req sr;
     memset(&sr, 0, sizeof sr);
     pthread_mutex_init(&sr.mu, NULL);
     cond_init_mono(&sr.cv);
 
-    pthread_mutex_lock(&p->mu);
-    int running = 0;
-    pthread_mutex_lock(&inst->mu);
-    running = inst->ctrl_running;
-    pthread_mutex_unlock(&inst->mu);
-    if (!running) {
-        pthread_mutex_unlock(&p->mu);
-        pthread_cond_destroy(&sr.cv);
-        pthread_mutex_destroy(&sr.mu);
-        return;
-    }
-    pthread_mutex_unlock(&p->mu);
-
     struct ctrl_item *it = calloc(1, sizeof *it);
     if (!it) abort();
     it->kind = CTRL_STOP;
     it->stop = &sr;
-    inst_enqueue_ctrl(inst, it);
 
-    pthread_mutex_lock(&sr.mu);
-    while (!sr.done) cond_wait_ms(&sr.cv, &sr.mu, 100);
-    pthread_mutex_unlock(&sr.mu);
+    pthread_mutex_lock(&p->mu);
+    inst_begin_retire_locked(p, inst);
+    pthread_mutex_lock(&inst->mu);
+    int running = inst->ctrl_running;
+    if (running) {
+        it->next = inst->ctrl_head;
+        inst->ctrl_head = it;
+        if (!inst->ctrl_tail) inst->ctrl_tail = it;
+        pthread_cond_broadcast(&inst->ctrl_cv);
+        it = NULL;
+    }
+    pthread_mutex_unlock(&inst->mu);
+    pthread_mutex_unlock(&p->mu);
+
+    free(it);
+    if (running) {
+        pthread_mutex_lock(&sr.mu);
+        while (!sr.done) cond_wait_ms(&sr.cv, &sr.mu, 100);
+        pthread_mutex_unlock(&sr.mu);
+    }
 
     pthread_cond_destroy(&sr.cv);
     pthread_mutex_destroy(&sr.mu);
+    pool_reap_retired(p);
 }
 
 /* ---- Control-thread synchronous RPC (used for initialize & tools/list; reader delivers reply) ---- */
@@ -2136,13 +2316,17 @@ static int inst_ensure_started(struct code_pool *p, struct mcp_instance *inst,
             if (it == inst) continue;
             if (it->state == INST_STARTING || it->state == INST_RUNNING || it->state == INST_STOPPING) {
                 live_cnt++;
-                if (it->state == INST_RUNNING && it->inflight_calls == 0 && !it->ctrl_busy) {
+                if (!it->retired && it->state == INST_RUNNING && it->inflight_calls == 0 && !it->ctrl_busy) {
                     if (it->last_used_mono_ms < oldest_ms) {
                         oldest_ms = it->last_used_mono_ms;
                         victim = it;
                     }
                 }
             }
+        }
+        for (struct mcp_instance *it = p->retired; it; it = it->next) {
+            if (it != inst && (it->state == INST_STARTING || it->state == INST_RUNNING || it->state == INST_STOPPING))
+                live_cnt++;
         }
 
         if (live_cnt < p->max_servers) {
@@ -2159,7 +2343,7 @@ static int inst_ensure_started(struct code_pool *p, struct mcp_instance *inst,
                                  live_cnt, p->max_servers);
             return -1;
         }
-        victim->state = INST_STOPPING;
+        inst_begin_retire_locked(p, victim);
         victim->refcount++;
         pthread_mutex_unlock(&p->mu);
 
@@ -2456,9 +2640,8 @@ static void *inst_reader_thread(void *arg) {
     size_t d_tail_len = 0;
 
     char chunk[16384];
-    int eof_or_stop = 0;
 
-    while (!eof_or_stop) {
+    for (;;) {
         struct pollfd pf[3];
         int nfds = 0;
         int idx_out = nfds++;
@@ -2502,7 +2685,6 @@ static void *inst_reader_thread(void *arg) {
         }
 
         if (idx_stop >= 0 && (pf[idx_stop].revents & (POLLIN | POLLHUP | POLLERR))) {
-            eof_or_stop = 1;
             break;
         }
 
@@ -2510,11 +2692,9 @@ static void *inst_reader_thread(void *arg) {
             ssize_t rn = read(out_fd, chunk, sizeof chunk);
             if (rn < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                eof_or_stop = 1;
                 break;
             }
             if (rn == 0) {
-                eof_or_stop = 1;
                 break;
             }
 
@@ -2973,13 +3153,26 @@ static void *inst_ctrl_thread(void *arg) {
     for (;;) {
         struct ctrl_item *it = NULL;
         int do_refresh = 1;
+        int exiting = 0;
+
+        pthread_mutex_lock(&p->mu);
         pthread_mutex_lock(&inst->mu);
-        while (!inst->ctrl_head && !inst->reply_head && !inst->ctrl_exit) {
+        for (;;) {
+            if (inst->ctrl_head || inst->reply_head || inst->ctrl_exit) break;
+            if (inst->state == INST_DOWN || inst->retired) {
+                pool_retire_inst_locked(p, inst);
+                inst->ctrl_exit = 1;
+                break;
+            }
+            pthread_mutex_unlock(&p->mu);
             pthread_cond_wait(&inst->ctrl_cv, &inst->mu);
-        }
-        if (inst->reply_head && !(inst->ctrl_head && inst->ctrl_head->kind == CTRL_STOP)) {
             pthread_mutex_unlock(&inst->mu);
             pthread_mutex_lock(&p->mu);
+            pthread_mutex_lock(&inst->mu);
+        }
+        exiting = inst->ctrl_exit;
+        if (!exiting && inst->reply_head && !(inst->ctrl_head && inst->ctrl_head->kind == CTRL_STOP)) {
+            pthread_mutex_unlock(&inst->mu);
             inst->ctrl_busy = 1;
             pthread_mutex_unlock(&p->mu);
             inst_drain_srv_replies(inst, 0, NULL);
@@ -2997,18 +3190,31 @@ static void *inst_ctrl_thread(void *arg) {
                 do_refresh = inst->refresh_dirty;
                 inst->refresh_dirty = 0;
             }
-        } else if (inst->ctrl_exit) {
+        }
+        if (!it && exiting) {
             inst->ctrl_running = 0;
             pthread_mutex_unlock(&inst->mu);
+            pthread_mutex_unlock(&p->mu);
             break;
         }
         pthread_mutex_unlock(&inst->mu);
-
-        if (!it) continue;
-
-        pthread_mutex_lock(&p->mu);
         inst->ctrl_busy = 1;
         pthread_mutex_unlock(&p->mu);
+
+        if (!it) {
+            pthread_mutex_lock(&p->mu);
+            inst->ctrl_busy = 0;
+            pthread_mutex_unlock(&p->mu);
+            continue;
+        }
+
+        if (exiting && it->kind != CTRL_STOP) {
+            ctrl_fail_item(p, it, "server stopped");
+            pthread_mutex_lock(&p->mu);
+            inst->ctrl_busy = 0;
+            pthread_mutex_unlock(&p->mu);
+            continue;
+        }
 
         switch (it->kind) {
             case CTRL_CALL:
@@ -3140,19 +3346,18 @@ static void *intake_worker_thread(void *arg) {
         }
 
         const char *owner = code_owner_project(&srv, job->project);
-        struct mcp_instance *inst = pool_get_or_create_inst(p, &srv, owner);
-        kb_code_server_free(&srv);
-        if (!inst) {
-            finish_call_job(p, job, CODE_CALL_ERROR, "server pool shutting down", 0, NULL);
-            continue;
-        }
-
         struct ctrl_item *it = calloc(1, sizeof *it);
         if (!it) abort();
         it->kind = CTRL_CALL;
         it->call = job;
-        inst_enqueue_ctrl(inst, it);
-        inst_unref(p, inst);
+        int enq = pool_enqueue_inst_work(p, &srv, owner, it);
+        kb_code_server_free(&srv);
+        if (enq != 0) {
+            free(it);
+            finish_call_job(p, job, CODE_CALL_ERROR, "server pool shutting down", 0, NULL);
+            continue;
+        }
+        pool_reap_retired(p);
     }
 
     return NULL;
@@ -3175,6 +3380,7 @@ struct code_pool *code_pool_new(const char *db_path, int max_servers, int idle_s
     p->daemon_queue_bytes = daemon_queue_bytes > 0 ? daemon_queue_bytes : (32 * 1024 * 1024);
     pthread_mutex_init(&p->mu, NULL);
     cond_init_mono(&p->intake_cv);
+    cond_init_mono(&p->retire_cv);
 
     for (int i = 0; i < MCP_INTAKE_WORKERS; i++) {
         if (pthread_create(&p->intake_tids[i], NULL, intake_worker_thread, p) == 0) {
@@ -3182,12 +3388,26 @@ struct code_pool *code_pool_new(const char *db_path, int max_servers, int idle_s
         }
     }
     if (p->n_intake_threads == 0) {
+        pthread_cond_destroy(&p->retire_cv);
         pthread_cond_destroy(&p->intake_cv);
         pthread_mutex_destroy(&p->mu);
         free(p);
         return NULL;
     }
     return p;
+}
+
+static void free_inst_list(struct code_pool *p, struct mcp_instance *list) {
+    while (list) {
+        struct mcp_instance *inst = list;
+        list = inst->next;
+        while (inst->ctrl_head) {
+            struct ctrl_item *ci = inst->ctrl_head;
+            inst->ctrl_head = ci->next;
+            ctrl_fail_item(p, ci, "daemon shutting down");
+        }
+        inst_destroy(inst);
+    }
 }
 
 void code_pool_free(struct code_pool *p) {
@@ -3204,39 +3424,28 @@ void code_pool_free(struct code_pool *p) {
         pthread_join(p->intake_tids[i], NULL);
     }
 
-    /* Signal every instance's ctrl_thread to stop and exit, then join them all. */
-    for (;;) {
-        struct mcp_instance *inst = NULL;
-        pthread_t ctid;
-        int join_ctrl = 0;
-
-        pthread_mutex_lock(&p->mu);
-        for (struct mcp_instance *it = p->instances; it; it = it->next) {
-            pthread_mutex_lock(&it->mu);
-            if (it->ctrl_joinable) {
-                it->ctrl_exit = 1;
-                it->stopping = 1;
-                pthread_cond_broadcast(&it->ctrl_cv);
-                pthread_cond_broadcast(&it->ctrl_wait_cv);
-                if (it->stop_pipe[1] >= 0) {
-                    char b = 'q';
-                    ssize_t n = write(it->stop_pipe[1], &b, 1);
-                    (void)n;
-                }
-                ctid = it->ctrl_tid;
-                it->ctrl_joinable = 0;
-                join_ctrl = 1;
-                inst = it;
-                pthread_mutex_unlock(&it->mu);
-                break;
-            }
-            pthread_mutex_unlock(&it->mu);
-        }
-        pthread_mutex_unlock(&p->mu);
-
-        if (!inst) break;
-        if (join_ctrl) pthread_join(ctid, NULL);
+    /* Retire every active instance and wake every retired instance so all ctrl_threads exit. */
+    pthread_mutex_lock(&p->mu);
+    while (p->instances) {
+        inst_begin_retire_locked(p, p->instances);
     }
+    for (struct mcp_instance *it = p->retired; it; it = it->next) {
+        pthread_mutex_lock(&it->mu);
+        it->ctrl_exit = 1;
+        it->stopping = 1;
+        pthread_cond_broadcast(&it->ctrl_cv);
+        pthread_cond_broadcast(&it->ctrl_wait_cv);
+        if (it->stop_pipe[1] >= 0) {
+            char b = 'q';
+            ssize_t n = write(it->stop_pipe[1], &b, 1);
+            (void)n;
+        }
+        pthread_mutex_unlock(&it->mu);
+    }
+    pthread_mutex_unlock(&p->mu);
+
+    pool_reap_retired(p);
+    pool_wait_retiring_joins(p);
 
     /* Fail any leftover ctrl items or intake jobs. */
     while (p->intake_head) {
@@ -3245,18 +3454,10 @@ void code_pool_free(struct code_pool *p) {
         finish_call_job(p, j, CODE_CALL_ERROR, "daemon shutting down", 0, NULL);
     }
 
-    while (p->instances) {
-        struct mcp_instance *inst = p->instances;
-        p->instances = inst->next;
-        while (inst->ctrl_head) {
-            struct ctrl_item *ci = inst->ctrl_head;
-            inst->ctrl_head = ci->next;
-            if (ci->kind == CTRL_CALL && ci->call)
-                finish_call_job(p, ci->call, CODE_CALL_ERROR, "daemon shutting down", 0, NULL);
-            free(ci);
-        }
-        inst_destroy(inst);
-    }
+    free_inst_list(p, p->instances);
+    p->instances = NULL;
+    free_inst_list(p, p->retired);
+    p->retired = NULL;
 
     while (p->crashes) {
         struct crash_record *c = p->crashes;
@@ -3264,6 +3465,7 @@ void code_pool_free(struct code_pool *p) {
         free(c);
     }
 
+    pthread_cond_destroy(&p->retire_cv);
     pthread_cond_destroy(&p->intake_cv);
     pthread_mutex_destroy(&p->mu);
     free(p);
@@ -3293,13 +3495,6 @@ int code_pool_discover(struct code_pool *p, const char *project, const char *ser
     }
 
     const char *owner = code_owner_project(&srv, project);
-    struct mcp_instance *inst = pool_get_or_create_inst(p, &srv, owner);
-    kb_code_server_free(&srv);
-    if (!inst) {
-        if (err) *err = strdup("server pool shutting down");
-        return -1;
-    }
-
     struct discover_req dr;
     memset(&dr, 0, sizeof dr);
     dr.project = project ? strdup(project) : strdup("");
@@ -3311,7 +3506,17 @@ int code_pool_discover(struct code_pool *p, const char *project, const char *ser
     if (!it) abort();
     it->kind = CTRL_DISCOVER;
     it->disc = &dr;
-    inst_enqueue_ctrl(inst, it);
+
+    int enq = pool_enqueue_inst_work(p, &srv, owner, it);
+    kb_code_server_free(&srv);
+    if (enq != 0) {
+        free(it);
+        free(dr.project);
+        pthread_cond_destroy(&dr.cv);
+        pthread_mutex_destroy(&dr.mu);
+        if (err) *err = strdup("server pool shutting down");
+        return -1;
+    }
 
     pthread_mutex_lock(&dr.mu);
     while (!dr.done) cond_wait_ms(&dr.cv, &dr.mu, 100);
@@ -3332,7 +3537,7 @@ int code_pool_discover(struct code_pool *p, const char *project, const char *ser
     free(dr.project);
     pthread_cond_destroy(&dr.cv);
     pthread_mutex_destroy(&dr.mu);
-    inst_unref(p, inst);
+    pool_reap_retired(p);
     return rc;
 }
 
@@ -3379,6 +3584,27 @@ void code_pool_dispatch(struct code_pool *p, const char *project, const char *se
     pthread_mutex_unlock(&p->mu);
 }
 
+static void cancel_inst_list_locked(struct mcp_instance *list, struct code_call_handle *h,
+                                    struct code_call_handle **to_unref) {
+    for (struct mcp_instance *it = list; it; it = it->next) {
+        pthread_mutex_lock(&it->mu);
+        pthread_cond_broadcast(&it->ctrl_wait_cv);
+        struct pending_rpc **pp = &it->pending;
+        while (*pp) {
+            if ((*pp)->h == h) {
+                struct pending_rpc *cur = *pp;
+                *pp = cur->next;
+                *to_unref = cur->h;
+                free(cur);
+                if (it->inflight_calls > 0) it->inflight_calls--;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&it->mu);
+    }
+}
+
 void code_pool_cancel_call(struct code_pool *p, struct code_call_handle *h) {
     if (!p || !h) return;
 
@@ -3390,26 +3616,20 @@ void code_pool_cancel_call(struct code_pool *p, struct code_call_handle *h) {
         }
     }
     /* Wake any starting/waiting instance condvars AND remove from inst->pending if already sent. */
-    for (struct mcp_instance *it = p->instances; it; it = it->next) {
-        pthread_mutex_lock(&it->mu);
-        pthread_cond_broadcast(&it->ctrl_wait_cv);
-        struct pending_rpc **pp = &it->pending;
-        while (*pp) {
-            if ((*pp)->h == h) {
-                struct pending_rpc *cur = *pp;
-                *pp = cur->next;
-                to_unref = cur->h;
-                free(cur);
-                if (it->inflight_calls > 0) it->inflight_calls--;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
-        pthread_mutex_unlock(&it->mu);
-    }
+    cancel_inst_list_locked(p->instances, h, &to_unref);
+    if (!to_unref) cancel_inst_list_locked(p->retired, h, &to_unref);
     pthread_mutex_unlock(&p->mu);
 
     if (to_unref) code_call_handle_unref(to_unref);
+}
+
+static void pool_stop_targets(struct code_pool *p, struct mcp_instance **targets, int nt) {
+    for (int i = 0; i < nt; i++) {
+        inst_stop_sync(p, targets[i]);
+        inst_unref(p, targets[i]);
+    }
+    pool_reap_retired(p);
+    pool_wait_retiring_joins(p);
 }
 
 int code_pool_tick(struct code_pool *p, time_t now) {
@@ -3423,14 +3643,15 @@ int code_pool_tick(struct code_pool *p, time_t now) {
     int nv = 0;
 
     pthread_mutex_lock(&p->mu);
-    for (struct mcp_instance *it = p->instances; it; it = it->next) {
-        if (it->state == INST_RUNNING && it->inflight_calls == 0 && !it->ctrl_busy) {
-            if (now_m - it->last_used_mono_ms >= idle_ms && nv < 64) {
-                it->state = INST_STOPPING;
-                it->refcount++;
-                victims[nv++] = it;
-            }
+    for (struct mcp_instance *it = p->instances; it && nv < 64; ) {
+        struct mcp_instance *nx = it->next;
+        if (it->state == INST_RUNNING && it->inflight_calls == 0 && !it->ctrl_busy &&
+            now_m - it->last_used_mono_ms >= idle_ms) {
+            inst_begin_retire_locked(p, it);
+            it->refcount++;
+            victims[nv++] = it;
         }
+        it = nx;
     }
     pthread_mutex_unlock(&p->mu);
 
@@ -3438,10 +3659,15 @@ int code_pool_tick(struct code_pool *p, time_t now) {
         inst_stop_sync(p, victims[i]);
         inst_unref(p, victims[i]);
     }
+    pool_reap_retired(p);
 
     int live = 0;
     pthread_mutex_lock(&p->mu);
     for (struct mcp_instance *it = p->instances; it; it = it->next) {
+        if (it->state == INST_STARTING || it->state == INST_RUNNING || it->state == INST_STOPPING)
+            live++;
+    }
+    for (struct mcp_instance *it = p->retired; it; it = it->next) {
         if (it->state == INST_STARTING || it->state == INST_RUNNING || it->state == INST_STOPPING)
             live++;
     }
@@ -3455,24 +3681,22 @@ void code_pool_stop(struct code_pool *p, const char *scope_project, const char *
     int nt = 0;
 
     pthread_mutex_lock(&p->mu);
-    for (struct mcp_instance *it = p->instances; it && nt < 128; it = it->next) {
-        if (it->state == INST_DOWN) continue;
-        if (server_name && *server_name && strcmp(it->srv.name, server_name) != 0) continue;
-        if (scope_project && *scope_project) {
-            if (strcmp(it->srv.scope_project, scope_project) != 0 &&
-                strcmp(it->owner_project, scope_project) != 0)
-                continue;
+    for (struct mcp_instance *it = p->instances; it && nt < 128; ) {
+        struct mcp_instance *nx = it->next;
+        if (it->state != INST_DOWN &&
+            (!server_name || !*server_name || strcmp(it->srv.name, server_name) == 0) &&
+            (!scope_project || !*scope_project ||
+             strcmp(it->srv.scope_project, scope_project) == 0 ||
+             strcmp(it->owner_project, scope_project) == 0)) {
+            inst_begin_retire_locked(p, it);
+            it->refcount++;
+            targets[nt++] = it;
         }
-        it->state = INST_STOPPING;
-        it->refcount++;
-        targets[nt++] = it;
+        it = nx;
     }
     pthread_mutex_unlock(&p->mu);
 
-    for (int i = 0; i < nt; i++) {
-        inst_stop_sync(p, targets[i]);
-        inst_unref(p, targets[i]);
-    }
+    pool_stop_targets(p, targets, nt);
 }
 
 /* Exact instance identity (CODE-ADMIN-02): one registration's instance for one owner ("" = shared), nothing that merely
@@ -3481,19 +3705,20 @@ void code_pool_stop_inst(struct code_pool *p, const char *reg_id, const char *ow
     if (!p || !reg_id || !*reg_id) return;
     struct mcp_instance *targets[128];
     int nt = 0;
+    const char *owner = owner_project ? owner_project : "";
     pthread_mutex_lock(&p->mu);
-    for (struct mcp_instance *it = p->instances; it && nt < 128; it = it->next) {
-        if (it->state == INST_DOWN) continue;
-        if (strcmp(it->srv.reg_id, reg_id) != 0 || strcmp(it->owner_project, owner_project ? owner_project : "") != 0) continue;
-        it->state = INST_STOPPING;
-        it->refcount++;
-        targets[nt++] = it;
+    for (struct mcp_instance *it = p->instances; it && nt < 128; ) {
+        struct mcp_instance *nx = it->next;
+        if (it->state != INST_DOWN && strcmp(it->srv.reg_id, reg_id) == 0 &&
+            strcmp(it->owner_project, owner) == 0) {
+            inst_begin_retire_locked(p, it);
+            it->refcount++;
+            targets[nt++] = it;
+        }
+        it = nx;
     }
     pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < nt; i++) {
-        inst_stop_sync(p, targets[i]);
-        inst_unref(p, targets[i]);
-    }
+    pool_stop_targets(p, targets, nt);
 }
 
 /* Every instance of one registration, whatever its owner: used when that registration was replaced or removed. */
@@ -3502,17 +3727,17 @@ void code_pool_stop_reg(struct code_pool *p, const char *reg_id) {
     struct mcp_instance *targets[128];
     int nt = 0;
     pthread_mutex_lock(&p->mu);
-    for (struct mcp_instance *it = p->instances; it && nt < 128; it = it->next) {
-        if (it->state == INST_DOWN || strcmp(it->srv.reg_id, reg_id) != 0) continue;
-        it->state = INST_STOPPING;
-        it->refcount++;
-        targets[nt++] = it;
+    for (struct mcp_instance *it = p->instances; it && nt < 128; ) {
+        struct mcp_instance *nx = it->next;
+        if (it->state != INST_DOWN && strcmp(it->srv.reg_id, reg_id) == 0) {
+            inst_begin_retire_locked(p, it);
+            it->refcount++;
+            targets[nt++] = it;
+        }
+        it = nx;
     }
     pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < nt; i++) {
-        inst_stop_sync(p, targets[i]);
-        inst_unref(p, targets[i]);
-    }
+    pool_stop_targets(p, targets, nt);
 }
 
 void code_pool_reset_crashes_inst(struct code_pool *p, const char *reg_id, const char *owner_project) {
@@ -3520,19 +3745,6 @@ void code_pool_reset_crashes_inst(struct code_pool *p, const char *reg_id, const
     pthread_mutex_lock(&p->mu);
     for (struct crash_record *c = p->crashes; c; c = c->next) {
         if (strcmp(c->reg_id, reg_id) != 0 || strcmp(c->owner_project, owner_project ? owner_project : "") != 0) continue;
-        c->count = 0;
-        c->tripped = 0;
-    }
-    pthread_mutex_unlock(&p->mu);
-}
-
-void code_pool_reset_crashes(struct code_pool *p, const char *project, const char *server_name) {
-    if (!p) return;
-    pthread_mutex_lock(&p->mu);
-    for (struct crash_record *c = p->crashes; c; c = c->next) {
-        if (server_name && *server_name && strcmp(c->server_name, server_name) != 0) continue;
-        if (project && *project && c->owner_project[0] != '\0' && strcmp(c->owner_project, project) != 0)
-            continue;
         c->count = 0;
         c->tripped = 0;
     }
@@ -3572,6 +3784,8 @@ json_object *code_pool_status_json(struct code_pool *p, long *total_mem_mb, int 
     if (nprojects) *nprojects = 0;
     json_object *arr = json_object_new_array();
     if (!p) return arr;
+
+    pool_reap_retired(p);
 
     struct status_snap *snaps = NULL;
     size_t nsnaps = 0, cap = 0;

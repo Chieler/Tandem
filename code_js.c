@@ -854,6 +854,27 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
     JS_FreeCString(ctx, server);
     JS_FreeCString(ctx, tool);
 
+    /* Guard against JS Promise/JSON protocols when a catalogued tool is named 'then' or 'toJSON'. */
+    if (strcmp(tool_copy, "then") == 0 && argc == 2 &&
+        JS_IsFunction(ctx, argv[0]) && JS_IsFunction(ctx, argv[1])) {
+        JSValue err = JS_NewTypeError(
+            ctx,
+            "cannot await tools.%s directly when it defines a tool named 'then'; call tools.%s[\"then\"](args)",
+            srv_copy, srv_copy);
+        JSValue cr = JS_Call(ctx, argv[1], JS_UNDEFINED, 1, &err);
+        if (JS_IsException(cr)) JS_FreeValue(ctx, JS_GetException(ctx));
+        else JS_FreeValue(ctx, cr);
+        JS_FreeValue(ctx, err);
+        free(srv_copy);
+        free(tool_copy);
+        return JS_UNDEFINED;
+    }
+    if (strcmp(tool_copy, "toJSON") == 0 && argc == 1 && JS_IsString(argv[0])) {
+        free(srv_copy);
+        free(tool_copy);
+        return JS_UNDEFINED;
+    }
+
     const struct code_run_opts *opts = r->opts;
     const struct code_server_hint *shint = find_server_hint(opts, srv_copy);
     int has_cat = server_has_catalog(opts, srv_copy);
@@ -1178,8 +1199,15 @@ static JSValue js_server_proxy_get(JSContext *ctx, JSValueConst this_val, int ar
     const char *prop = JS_ToCString(ctx, argv[1]);
     if (!prop) { JS_FreeValue(ctx, JS_GetException(ctx)); return JS_UNDEFINED; }
     if (is_reserved_prop(prop)) {
-        JS_FreeCString(ctx, prop);
-        return JS_UNDEFINED;
+        struct run_state *r = (struct run_state *)JS_GetContextOpaque(ctx);
+        const char *srv = JS_ToCString(ctx, func_data[0]);
+        int allowed = (r && r->opts && srv && find_tool_meta(r->opts, srv, prop) != NULL);
+        if (srv) JS_FreeCString(ctx, srv);
+        else JS_FreeValue(ctx, JS_GetException(ctx));
+        if (!allowed) {
+            JS_FreeCString(ctx, prop);
+            return JS_UNDEFINED;
+        }
     }
     JSValue data[2] = { func_data[0], argv[1] };
     JSValue fn = JS_NewCFunctionData(ctx, js_bridge_call, 1, 0, 2, data);
@@ -1193,8 +1221,13 @@ static JSValue js_tools_proxy_get(JSContext *ctx, JSValueConst this_val, int arg
     const char *prop = JS_ToCString(ctx, argv[1]);
     if (!prop) { JS_FreeValue(ctx, JS_GetException(ctx)); return JS_UNDEFINED; }
     if (is_reserved_prop(prop)) {
-        JS_FreeCString(ctx, prop);
-        return JS_UNDEFINED;
+        struct run_state *r = (struct run_state *)JS_GetContextOpaque(ctx);
+        int allowed = (r && r->opts &&
+                       (find_server_hint(r->opts, prop) != NULL || server_has_catalog(r->opts, prop)));
+        if (!allowed) {
+            JS_FreeCString(ctx, prop);
+            return JS_UNDEFINED;
+        }
     }
     JSValue target = JS_NewObject(ctx);
     JSValue handler = JS_NewObject(ctx);

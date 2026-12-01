@@ -418,7 +418,7 @@ cntctr code grant gh.list_* read                      # allow its read tools in 
 cntctr code status --verbose                          # daemon, servers, memory, last use
 ```
 
-In an agent session, `code_find` then `code_run` do the rest. `code_run` has no network, filesystem or `require`: a script can reach only the tool bridge, and every call through it is checked like a direct call.
+In an agent session, `code_find` then `code_run` do the rest. `code_run` has no network, filesystem or `require`: a script can reach only the tool bridge, and every call through it is checked like a direct call. Catalogued servers or tools whose names collide with JavaScript properties (`then`, `toJSON`, `toString`, `valueOf`, `constructor`, `inspect`) are callable via bracket access (`tools["<server>"]["<tool>"](args)`); when a server defines a tool named `then`, do not `await tools.<server>` directly.
 
 ### Permissions
 

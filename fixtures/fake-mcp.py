@@ -88,9 +88,31 @@ def main():
     ap.add_argument("--pid-file", default=None)
     ap.add_argument("--fail-list-after-changed", type=int, default=0)
     ap.add_argument("--evil-tool-names", action="store_true")
+    ap.add_argument("--multi-content", action="store_true")
+    ap.add_argument("--fork-ignorer-pid", default=None)
+    ap.add_argument("--reserved-tools", action="store_true")
     args = ap.parse_args()
 
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+    if args.fork_ignorer_pid:
+        gpid = os.fork()
+        if gpid == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            # Close inherited stdio pipes so EOF does not wait on us, only process group does.
+            try:
+                devnull = os.open(os.devnull, os.O_RDWR)
+                os.dup2(devnull, 0)
+                os.dup2(devnull, 1)
+                os.dup2(devnull, 2)
+                if devnull > 2:
+                    os.close(devnull)
+            except OSError:
+                pass
+            atomic_touch(args.fork_ignorer_pid, f"{os.getpid()}\n")
+            while True:
+                time.sleep(10)
+            os._exit(0)
 
     if args.pid_file:
         atomic_touch(args.pid_file, f"{os.getpid()}\n")
@@ -262,6 +284,17 @@ def main():
             for evil in ("bad\ntool", "ctl\x7fname", "x" * 200):
                 tools.append({"name": evil, "description": "name with control bytes or too long",
                               "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}})
+
+        if args.multi_content:
+            for mname in ("multi_text", "mixed_content", "multi_err"):
+                tools.append({"name": mname, "description": f"Multi-block content tool {mname}",
+                              "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}})
+
+        if args.reserved_tools:
+            for rname in ("then", "toJSON", "toString", "valueOf", "constructor", "inspect"):
+                tools.append({"name": rname, "description": f"Reserved-name tool {rname}",
+                              "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+                              "annotations": {"readOnlyHint": True}})
 
         for dname in dyn_copy:
             tools.append(
@@ -558,6 +591,55 @@ def main():
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {"content": [{"type": "text", "text": json.dumps({"emitted": True, "added": add_tool})}]},
+                    }
+                )
+            elif tname == "multi_text":
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": "FIRST"},
+                                {"type": "text", "text": "SECOND_CRITICAL"},
+                            ]
+                        },
+                    }
+                )
+            elif tname == "mixed_content":
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": "FIRST"},
+                                {"type": "image", "data": "AA==", "mimeType": "image/png"},
+                                {"type": "text", "text": "THIRD"},
+                            ]
+                        },
+                    }
+                )
+            elif tname == "multi_err":
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": True,
+                            "content": [
+                                {"type": "text", "text": "ERR_ONE"},
+                                {"type": "text", "text": "ERR_TWO"},
+                            ],
+                        },
+                    }
+                )
+            elif tname in ("then", "toJSON", "toString", "valueOf", "constructor", "inspect") and args.reserved_tools:
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": json.dumps({"called": tname, "args": targs})}]},
                     }
                 )
             elif tname.startswith("tag_") or tname in dynamic_tools:

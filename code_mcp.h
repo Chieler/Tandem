@@ -45,7 +45,6 @@ void code_pool_stop(struct code_pool *p, const char *scope_project, const char *
 void code_pool_stop_reg(struct code_pool *p, const char *reg_id);
 void code_pool_stop_inst(struct code_pool *p, const char *reg_id, const char *owner_project);
 void code_pool_reset_crashes_inst(struct code_pool *p, const char *reg_id, const char *owner_project);
-void code_pool_reset_crashes(struct code_pool *p, const char *project, const char *server_name);
 json_object *code_pool_status_json(struct code_pool *p, long *total_mem_mb, int *nprojects);
 
 #endif

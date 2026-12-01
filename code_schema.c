@@ -1044,15 +1044,26 @@ char *code_suggest_names(const char *typed, const char *const *candidates, size_
     if (m == 0) { free(items); return NULL; }
     qsort(items, m, sizeof *items, sug_cmp);
     size_t keep = m < 3 ? m : 3;
-    size_t cap = 1;
-    for (size_t i = 0; i < keep; i++) cap += strlen(items[i].name) + 2;
-    char *out = malloc(cap);
-    if (!out) { free(items); return NULL; }
-    out[0] = '\0';
+    size_t total = 0;
     for (size_t i = 0; i < keep; i++) {
-        if (i > 0) strcat(out, ", ");
-        strcat(out, items[i].name);
+        if (i > 0) total += 2;
+        total += strlen(items[i].name);
     }
+    char *out = malloc(total + 1);
+    if (!out) { free(items); return NULL; }
+    size_t off = 0;
+    for (size_t i = 0; i < keep; i++) {
+        if (i > 0) {
+            memcpy(out + off, ", ", 2);
+            off += 2;
+        }
+        size_t nlen = strlen(items[i].name);
+        if (nlen > 0) {
+            memcpy(out + off, items[i].name, nlen);
+            off += nlen;
+        }
+    }
+    out[off] = '\0';
     free(items);
     return out;
 }

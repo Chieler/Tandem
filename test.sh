@@ -5657,6 +5657,124 @@ print(json.dumps({
     same "code-mcp CODE-MCP-04 stale echo never reached any rb server" "$(grep -c '^echo$' "$d/p10/rb.calls" 2>/dev/null || true)" "0"
 
     _cm_stop "$d/p10/kb.db"
+
+    # 11. T3 audit fixes: multi-block content, grandchild reap, retired threads, reserved names
+    mkdir -p "$d/p11/projA" "$d/p11c/projA"
+    projA=$(CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb resolve-cwd "$d/p11/projA")
+
+    # 11a. multi-block and non-text content preservation in unwrap_mcp_call_response
+    _cm_add "$d/p11/kb.db" "$d/p11/projA" mc --cmd "$py" --arg "$fixture" --arg "--multi-content" --trust annotations >/dev/null 2>&1
+    local reg_mc
+    reg_mc=$(CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb server-get "$projA" mc | jq -r '.reg_id')
+    CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb grant-put "$projA" "$reg_mc" mc "*" access read "" orch "seed" 0 >/dev/null
+    _cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"discover",project:$p,server:"mc"}')" >/dev/null 2>&1
+
+    out=$(_cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.mc.multi_text({});"}')" 2>&1)
+    same "code-mcp T3-1 multi_text succeeds" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    check "code-mcp T3-1 multi_text keeps FIRST" "$(printf '%s' "$out" | jq -r '.result')" "FIRST"
+    check "code-mcp T3-1 multi_text keeps SECOND_CRITICAL" "$(printf '%s' "$out" | jq -r '.result')" "SECOND_CRITICAL"
+    local mc_rid mc_stored
+    mc_rid=$(printf '%s' "$out" | jq -r '.run_id // ""')
+    mc_stored=$(sq "$d/p11/kb.db" "SELECT result FROM code_runs WHERE id='$mc_rid'")
+    check "code-mcp T3-1 stored code_runs.result keeps SECOND_CRITICAL" "$mc_stored" "SECOND_CRITICAL"
+
+    out=$(_cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.mc.mixed_content({});"}')" 2>&1)
+    same "code-mcp T3-1 mixed_content succeeds" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    same "code-mcp T3-1 mixed_content preserves all 3 blocks" "$(printf '%s' "$out" | jq -r '.result | fromjson | length' 2>/dev/null || echo 0)" "3"
+    check "code-mcp T3-1 mixed_content preserves image mimeType" "$(printf '%s' "$out" | jq -r '.result')" "image/png"
+    check "code-mcp T3-1 mixed_content preserves THIRD block" "$(printf '%s' "$out" | jq -r '.result')" "THIRD"
+
+    out=$(_cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.mc.multi_err({});"}')" 2>&1)
+    same "code-mcp T3-1 multi_err sets is_error=true" "$(printf '%s' "$out" | jq -r '.is_error')" "true"
+    check "code-mcp T3-1 multi_err keeps ERR_ONE" "$(printf '%s' "$out" | jq -r '.result')" "ERR_ONE"
+    check "code-mcp T3-1 multi_err keeps ERR_TWO" "$(printf '%s' "$out" | jq -r '.result')" "ERR_TWO"
+
+    # 11b. reap_child_process kills SIGTERM-ignoring grandchild on restart AND after leader crash
+    _cm_add "$d/p11/kb.db" "$d/p11/projA" forker --cmd "$py" --arg "$fixture" --arg "--fork-ignorer-pid" --arg "$d/p11/gc.pid" --trust annotations >/dev/null 2>&1
+    local reg_fk
+    reg_fk=$(CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb server-get "$projA" forker | jq -r '.reg_id')
+    CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb grant-put "$projA" "$reg_fk" forker "*" access read "" orch "seed" 0 >/dev/null
+
+    rm -f "$d/p11/gc.pid"
+    out=$(_cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.forker.ping({});"}')" 2>&1)
+    same "code-mcp T3-2 forker ping succeeds" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    _cm_wait_file "$d/p11/gc.pid" >/dev/null
+    local gpid1 gpid2
+    gpid1=$(cat "$d/p11/gc.pid" 2>/dev/null)
+    same "code-mcp T3-2 grandchild 1 started alive" "$(kill -0 "$gpid1" 2>/dev/null && echo alive || echo dead)" "alive"
+    _cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"restart",project:$p,server:"forker"}')" >/dev/null 2>&1
+    same "code-mcp T3-2 restart killed SIGTERM-ignoring grandchild" "$(_cm_wait_dead "$gpid1" && echo dead || echo alive)" "dead"
+    kill -9 "$gpid1" 2>/dev/null || true
+
+    rm -f "$d/p11/gc.pid"
+    _cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.forker.ping({});"}')" >/dev/null 2>&1
+    _cm_wait_file "$d/p11/gc.pid" >/dev/null
+    gpid2=$(cat "$d/p11/gc.pid" 2>/dev/null)
+    _cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" '{method:"run",project:$p,caller:"t",script:"return await tools.forker.crash_now({});"}')" >/dev/null 2>&1
+    same "code-mcp T3-2 crash reap killed SIGTERM-ignoring grandchild" "$(_cm_wait_dead "$gpid2" && echo dead || echo alive)" "dead"
+    kill -9 "$gpid2" 2>/dev/null || true
+
+    # 11d. reserved tool & server names (then, toJSON, toString, valueOf, constructor, inspect)
+    : > "$d/p11/res.calls"
+    _cm_add "$d/p11/kb.db" "$d/p11/projA" res --cmd "$py" --arg "$fixture" --arg "--reserved-tools" --arg "--call-log" --arg "$d/p11/res.calls" --trust annotations >/dev/null 2>&1
+    _cm_add "$d/p11/kb.db" "$d/p11/projA" then --cmd "$py" --arg "$fixture" --trust annotations >/dev/null 2>&1
+    _cm_add "$d/p11/kb.db" "$d/p11/projA" toJSON --cmd "$py" --arg "$fixture" --trust annotations >/dev/null 2>&1
+    local sname r_id
+    for sname in res then toJSON; do
+        r_id=$(CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb server-get "$projA" "$sname" | jq -r '.reg_id')
+        CNTCTR_DB="$d/p11/kb.db" "$BIN" _test-code-kb grant-put "$projA" "$r_id" "$sname" "*" access read "" orch "seed" 0 >/dev/null
+        _cm_rpc "$d/p11/kb.db" "$(jq -nc --arg p "$projA" --arg s "$sname" '{method:"discover",project:$p,server:$s}')" >/dev/null 2>&1
+    done
+
+    local req_res
+    req_res=$(jq -nc --arg p "$projA" --arg sc 'const out = {}; for (const n of ["then","toJSON","toString","valueOf","constructor","inspect"]) { out[n] = (await tools.res[n]({x: 7})).called; } return out;' '{method:"run",project:$p,caller:"t",script:$sc}')
+    out=$(_cm_rpc "$d/p11/kb.db" "$req_res" 2>/dev/null)
+    same "code-mcp T3-4 reserved tool names all callable" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    for sname in then toJSON toString valueOf constructor inspect; do
+        same "code-mcp T3-4 tools.res[\"$sname\"] called $sname" "$(printf '%s' "$out" | jq -r ".result | fromjson | .[\"$sname\"] // \"\"" 2>/dev/null)" "$sname"
+    done
+
+    : > "$d/p11/res.calls"
+    req_res=$(jq -nc --arg p "$projA" --arg sc 'const s = await tools.mc; let caught = ""; try { await tools.res; } catch (e) { caught = e.message; } const j = JSON.stringify(tools.res); console.log(tools.res); return {ok: typeof s === "object", caught, j};' '{method:"run",project:$p,caller:"t",script:$sc}')
+    out=$(_cm_rpc "$d/p11/kb.db" "$req_res" 2>/dev/null)
+    same "code-mcp T3-4 await tools.mc & await tools.res safe" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    same "code-mcp T3-4 await tools.mc resolved cleanly" "$(printf '%s' "$out" | jq -r '.result | fromjson | .ok')" "true"
+    check "code-mcp T3-4 await tools.res rejected cleanly" "$(printf '%s' "$out" | jq -r '.result | fromjson | .caught')" "then"
+    same "code-mcp T3-4 await tools.res never called MCP then" "$(grep -c '^then$' "$d/p11/res.calls" 2>/dev/null || true)" "0"
+    same "code-mcp T3-4 JSON.stringify/console.log never called MCP toJSON" "$(grep -c '^toJSON$' "$d/p11/res.calls" 2>/dev/null || true)" "0"
+
+    req_res=$(jq -nc --arg p "$projA" --arg sc 'const t = await tools; const p1 = await tools["then"].ping(); const p2 = await tools["toJSON"].ping(); return {tok: typeof t === "object", ok1: p1.ok, ok2: p2.ok};' '{method:"run",project:$p,caller:"t",script:$sc}')
+    out=$(_cm_rpc "$d/p11/kb.db" "$req_res" 2>/dev/null)
+    same "code-mcp T3-4 reserved server names callable & await tools safe" "$(printf '%s' "$out" | jq -r '.is_error')" "false"
+    same "code-mcp T3-4 tools[\"then\"].ping ok" "$(printf '%s' "$out" | jq -r '.result | fromjson | .ok1')" "true"
+    same "code-mcp T3-4 tools[\"toJSON\"].ping ok" "$(printf '%s' "$out" | jq -r '.result | fromjson | .ok2')" "true"
+
+    _cm_stop "$d/p11/kb.db"
+
+    # 11c. retired instances: CNTCTR_CODE_MAX_SERVERS=1 + discover 12 registrations keeps daemon thread count bounded
+    local projC dpid_c t_base t_after
+    projC=$(CNTCTR_DB="$d/p11c/kb.db" "$BIN" _test-code-kb resolve-cwd "$d/p11c/projA")
+    _count_threads() {
+        if [ "$(uname -s)" = "Darwin" ]; then
+            ps -M -p "$1" 2>/dev/null | awk 'NR>1{c++} END{print c+0}'
+        else
+            ps -o nlwp= -p "$1" 2>/dev/null | tr -d ' '
+        fi
+    }
+    out=$(CNTCTR_CODE_MAX_SERVERS=1 _cm_rpc "$d/p11c/kb.db" '{"method":"status"}' 2>&1)
+    dpid_c=$(printf '%s' "$out" | jq -r '.pid // 0')
+    t_base=$(_count_threads "$dpid_c")
+    local idx
+    for idx in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        _cm_add "$d/p11c/kb.db" "$d/p11c/projA" "srv$idx" --cmd "$py" --arg "$fixture" --trust annotations >/dev/null 2>&1
+        CNTCTR_CODE_MAX_SERVERS=1 _cm_rpc "$d/p11c/kb.db" "$(jq -nc --arg p "$projC" --arg s "srv$idx" '{method:"discover",project:$p,server:$s}')" >/dev/null 2>&1
+    done
+    CNTCTR_CODE_MAX_SERVERS=1 _cm_rpc "$d/p11c/kb.db" "$(jq -nc --arg p "$projC" '{method:"restart",project:$p,server:"srv12"}')" >/dev/null 2>&1
+    out=$(CNTCTR_CODE_MAX_SERVERS=1 _cm_rpc "$d/p11c/kb.db" '{"method":"status"}' 2>&1)
+    same "code-mcp T3-3 status.servers empty after restart" "$(printf '%s' "$out" | jq -r '.server_count')" "0"
+    t_after=$(_count_threads "$dpid_c")
+    same "code-mcp T3-3 daemon threads bounded after 12 evictions + stop (got $t_after, base $t_base)" "$((t_after <= t_base))" "1"
+    _cm_stop "$d/p11c/kb.db"
 }
 if [ "${ONLY:-}" = code-mcp ]; then
     code_mcp_run

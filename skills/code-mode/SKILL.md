@@ -19,7 +19,7 @@ description: Use when a task needs tools from other MCP servers (GitHub, a brows
 ## Do this
 
 1. `code_find` with the intent ("list open pull requests"). Ask for one tool by name to get its full schema.
-2. `code_run` with a short script. Return only what you need; a result is capped, and `code_expand` returns the rest by its id.
+2. `code_run` with a short script. Return only what you need; a result is capped, and `code_expand` returns the rest by its id. For catalogued servers or tools with JS-reserved names (`then`, `toJSON`, `toString`, `valueOf`, `constructor`, `inspect`), use bracket notation (`tools["<server>"]["<tool>"](args)`) and avoid `await tools.<server>` directly.
 3. A denied call names the tool, its class (`read`, `write`, `destructive`) and the exact grant command. Nothing runs without a grant.
 
 ## Grants and who may make them
