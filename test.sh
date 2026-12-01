@@ -158,6 +158,106 @@ newpane() {
     echo "$pane"
 }
 
+# Audit T2: exercise the reply buffer while a waiter still owns the task.
+t2_reply_run() {
+  local sender worker other result id first different reply_text name option pane
+  local first_pid second_pid first_result second_result
+  local CNTCTR_DB="$TMPD/t2.db"
+  export CNTCTR_DB
+  sender=$(newpane t2_sender)
+  worker=$(newpane t2_worker)
+  other=$(newpane t2_other)
+
+  result=$(call "$sender" send '{"to":"t2_worker","text":"answer once"}')
+  id=$(txt "$result" | sed 's/sent id=//')
+  t set -s "@cntctr_wait_$id" 1
+  first=$(jq -nc --arg id "$id" '{id:$id,text:"first answer",insights:["T2 answer insight"]}')
+  different=$(jq -nc --arg id "$id" '{id:$id,text:"different answer"}')
+  same "audit T2 first reply succeeds" "$(txt "$(call "$worker" reply "$first")")" ok
+  same "audit T2 identical retry succeeds while waiting" "$(txt "$(call "$worker" reply "$first")")" ok
+  same "audit T2 second answer is rejected" "$(txt "$(call "$worker" reply "$different")")" "task $id already answered"
+  reply_text=$(t show-buffer -b "cntctr-reply-$id")
+  same "audit T2 first answer stays in the buffer" "$reply_text" "first answer"
+  same "audit T2 reply history is written once" "$(sq "$CNTCTR_DB" "SELECT count(*) FROM entries WHERE layer='history' AND title LIKE 'reply $id %'")" 1
+  same "audit T2 retry does not duplicate insights" "$(sq "$CNTCTR_DB" "SELECT count(*) FROM entries WHERE layer='insight' AND refs='$id'")" 1
+  t delete-buffer -b "cntctr-reply-$id"
+  for option in from to sender scope wait; do t set -su "@cntctr_${option}_$id"; done
+
+  result=$(call "$sender" send '{"to":"t2_worker","text":"one of two concurrent answers"}')
+  id=$(txt "$result" | sed 's/sent id=//')
+  t set -s "@cntctr_wait_$id" 1
+  first=$(jq -nc --arg id "$id" '{id:$id,text:"first contender"}')
+  different=$(jq -nc --arg id "$id" '{id:$id,text:"second contender"}')
+  call "$worker" reply "$first" > "$TMPD/t2-first" & first_pid=$!
+  call "$worker" reply "$different" > "$TMPD/t2-second" & second_pid=$!
+  wait "$first_pid" "$second_pid"
+  first_result=$(txt "$(cat "$TMPD/t2-first")")
+  second_result=$(txt "$(cat "$TMPD/t2-second")")
+  reply_text=$(t show-buffer -b "cntctr-reply-$id")
+  if [ "$first_result" = ok ]; then
+    same "audit T2 one concurrent reply wins" "$second_result/$reply_text" "task $id already answered/first contender"
+  else
+    same "audit T2 one concurrent reply wins" "$first_result/$second_result/$reply_text" "task $id already answered/ok/second contender"
+  fi
+  t delete-buffer -b "cntctr-reply-$id"
+  for option in from to sender scope wait; do t set -su "@cntctr_${option}_$id"; done
+
+  result=$(call "$sender" send '{"to":"t2_worker","text":"recipient only"}')
+  id=$(txt "$result" | sed 's/sent id=//')
+  t set -s "@cntctr_wait_$id" 1
+  different=$(jq -nc --arg id "$id" '{id:$id,text:"wrong recipient",from:"t2_worker"}')
+  result=$(call "$other" reply "$different")
+  check "audit T2 another pane cannot answer" "$(txt "$result")" "reply from the recipient pane"
+  same "audit T2 rejected reply writes no history" "$(sq "$CNTCTR_DB" "SELECT count(*) FROM entries WHERE layer='history' AND title LIKE 'reply $id %'")" 0
+  first=$(jq -nc --arg id "$id" '{id:$id,text:"paneless recipient answer"}')
+  result=$(call "" reply "$first")
+  check "audit T2 paneless server needs attribution" "$(txt "$result")" "pass from="
+  t set -su "@cntctr_wait_$id"
+  first=$(printf '%s' "$first" | jq -c '. + {from:"t2_worker"}')
+  same "audit T2 paneless recipient with from can reply" "$(txt "$(call "" reply "$first")")" ok
+  same "audit T2 identical retry succeeds after delivery" "$(txt "$(call "$worker" reply "$first")")" ok
+  same "audit T2 changed reply after delivery is rejected" "$(txt "$(call "$worker" reply "$different")")" "task $id already answered"
+  expect_screen "audit T2 paneless recipient answer reaches sender" "$sender" "paneless recipient answer"
+
+  result=$(call "$sender" send '{"to":"t2_worker","text":"answer with a storage fault"}')
+  id=$(txt "$result" | sed 's/sent id=//')
+  t set -s "@cntctr_wait_$id" 1
+  first=$(jq -nc --arg id "$id" '{id:$id,text:"retry after storage returns"}')
+  sq "$CNTCTR_DB" "CREATE TRIGGER t2_fail_receipt BEFORE INSERT ON meta
+    WHEN NEW.k LIKE 'reply:%' AND instr(NEW.v, '\"accepted\":true') > 0
+    BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END"
+  result=$(call "$worker" reply "$first")
+  check "audit T2 reply reports receipt write failure" "$(txt "$result")" "could not finalize reply"
+  if t show-buffer -b "cntctr-reply-$id" >/dev/null 2>&1; then
+    bad "audit T2 failed receipt leaves no reply for waiter"
+  else
+    ok_
+  fi
+  sq "$CNTCTR_DB" "DROP TRIGGER t2_fail_receipt"
+  same "audit T2 same reply succeeds after receipt write recovers" "$(txt "$(call "$worker" reply "$first")")" ok
+  same "audit T2 recovered reply has one history row" "$(sq "$CNTCTR_DB" "SELECT count(*) FROM entries WHERE layer='history' AND title LIKE 'reply $id %'")" 1
+  t delete-buffer -b "cntctr-reply-$id"
+  for option in from to sender scope wait; do t set -su "@cntctr_${option}_$id"; done
+
+  mkdir -p "$TMPD/t2-bin"
+  printf '#!/bin/sh\nexec cat\n' > "$TMPD/t2-bin/headroom"
+  chmod +x "$TMPD/t2-bin/headroom"
+  for name in $'t2\nnewline' 't2 space' $'t2\001control'; do
+    result=$(PATH="$TMPD/t2-bin:$PATH" call "$sender" spawn "$(jq -nc --arg name "$name" '{name:$name,harness:"claude",task:"test spawn validation"}')")
+    check "audit T2 spawn rejects whitespace or control in name" "$(txt "$result")" "name must not contain whitespace or control characters"
+  done
+  for pane in "$sender" "$worker" "$other"; do t kill-pane -t "$pane"; done
+}
+
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = audit-t2 ]; then
+  t2_reply_run
+  if [ "${ONLY:-}" = audit-t2 ]; then
+    printf '%s passed, %s failed\n' "$pass" "$fail"
+    [ "$fail" = 0 ]
+    exit $?
+  fi
+fi
+
 # Isolated 0.4.0 tests can run while another worktree runs the full suite.
 if [ "${ONLY:-}" = hooks ]; then
     python3 tests/hooks_step2.py "$BIN" "$TMPD"
@@ -6637,7 +6737,7 @@ same "reply ok" "$(txt "$out")" ok
 expect_screen "reply header lands in sender pane" "$S" "[cntctr reply from=b id=$id]"
 expect_screen "reply text lands in sender pane" "$S" "async answer"
 out=$(call "$B" reply "{\"id\":\"$id\",\"text\":\"again\"}")
-same "second reply to same id rejected" "$(txt "$out")" "unknown id $id"
+same "second reply to same id rejected" "$(txt "$out")" "task $id already answered"
 
 call "$S" send '{"to":"b","text":"blocking question","wait":true,"timeout":10}' > "$TMPD/block" &
 expect_screen "blocking send delivered" "$B" "blocking question"
@@ -6816,11 +6916,11 @@ same "reply to unknown id" "$(txt "$out")" "unknown id deadbeef"
 out=$(call "$B" reply '{"id":"../../x","text":"x"}')
 same "reply rejects malformed id" "$(txt "$out")" "unknown id ../../x"
 
-# Codex runs one shared MCP server outside any pane: reply must work without knowing its own pane
+# Codex runs one shared MCP server outside any pane and identifies the recipient with from=.
 out=$(call "$S" send '{"to":"b","text":"answer me from nowhere"}')
 id=$(txt "$out" | sed 's/sent id=//')
-out=$(session "" 2 "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"reply\",\"arguments\":{\"id\":\"$id\",\"text\":\"paneless answer\"}}}" | tail -n 1)
-same "reply from a server outside any pane" "$(txt "$out")" ok
+out=$(session "" 2 "$INIT" "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"reply\",\"arguments\":{\"id\":\"$id\",\"from\":\"b\",\"text\":\"paneless answer\"}}}" | tail -n 1)
+same "reply from a server outside any pane with from=" "$(txt "$out")" ok
 expect_screen "paneless reply is signed with the receiver's name" "$S" "[cntctr reply from=b id=$id]"
 expect_screen "paneless reply text" "$S" "paneless answer"
 

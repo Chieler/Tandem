@@ -1040,16 +1040,43 @@ static char *inject_ex(const char *pane, const char *who, const char *text, int 
 
 static char *inject(const char *pane, const char *who, const char *text) { return inject_ex(pane, who, text, 1); }
 
-static void new_id(char id[9]) { snprintf(id, 9, "%08x", arc4random()); }
+static char *sopt_get(const char *name);
 
-/* Record that we sent message `id`, and whether we block on its reply. */
-static void track(const char *id, int wait) {
+static char *reply_key(const char *id) {
+    return fmt("reply:%s:%lld:%s", self_socket, server_start, id);
+}
+
+/* Allocate and track an id before dispatch, avoiding live tasks and reply receipts. */
+static int track(char id[9], int wait, char **err) {
+    char *kb_err = NULL;
+    sqlite3 *db = kb(&kb_err);
+    free(kb_err);
+    int lock = lock_pane("@cntctr_task_ids", err);
+    if (lock < 0) {
+        sqlite3_close(db);
+        return -1;
+    }
+
     char opt[48];
-    snprintf(opt, sizeof opt, "@cntctr_from_%s", id);
-    free(TMUXE(NULL, "set", "-s", opt, caller_pane));
-    char *err = NULL;
-    sqlite3 *db = kb(&err);
-    free(err);
+    for (;;) {
+        snprintf(id, 9, "%08x", arc4random());
+        snprintf(opt, sizeof opt, "@cntctr_from_%s", id);
+        char *used = sopt_get(opt);
+        if (!used && db) {
+            char *key = reply_key(id);
+            used = kb_meta_get(db, key);
+            free(key);
+        }
+        if (!used) break;
+        free(used);
+    }
+    *err = TMUXE(NULL, "set", "-s", opt, caller_pane);
+    close(lock);
+    if (*err) {
+        sqlite3_close(db);
+        return -1;
+    }
+
     if (db) {
         struct project p;
         resolve_project(db, caller_pane, &p);
@@ -1063,10 +1090,9 @@ static void track(const char *id, int wait) {
         snprintf(opt, sizeof opt, "@cntctr_wait_%s", id);
         free(TMUXE(NULL, "set", "-s", opt, "1"));
     }
+    return 0;
 }
 
-/* Record which pane message `id` went to, so reply can name the replier
- * without knowing its own pane (Codex runs one shared server outside any pane). */
 static void track_to(const char *id, const char *pane) {
     char opt[48];
     snprintf(opt, sizeof opt, "@cntctr_to_%s", id);
@@ -1179,15 +1205,12 @@ static int deliver(const char *pane, const char *name, const char *scope, const 
 }
 
 /* Serialize claims with active waiters. Delete late buffers only after durable delivery. */
-static int deliver_buffer(const char *buf, const char *id, const char *agent) {
-    char *err = NULL, *text = NULL;
-    int lock = lock_pane(buf, &err);
-    free(err);
-    if (lock < 0) return -1;
+static int deliver_buffer_locked(const char *buf, const char *id, const char *agent) {
+    char *text = NULL;
     char wait_opt[64];
     snprintf(wait_opt, sizeof wait_opt, "@cntctr_wait_%s", id);
     char *waiting = sopt_get(wait_opt);
-    if (waiting) { free(waiting); close(lock); return 0; }
+    if (waiting) { free(waiting); return 0; }
     int rc = 0;
     if (TMUX(NULL, &text, "show-buffer", "-b", buf) == 0) {
         char opt[64];
@@ -1207,6 +1230,15 @@ static int deliver_buffer(const char *buf, const char *id, const char *agent) {
         free(env), free(pane), free(scope), free(name);
     }
     free(text);
+    return rc;
+}
+
+static int deliver_buffer(const char *buf, const char *id, const char *agent) {
+    char *err = NULL;
+    int lock = lock_pane(buf, &err);
+    free(err);
+    if (lock < 0) return -1;
+    int rc = deliver_buffer_locked(buf, id, agent);
     close(lock);
     return rc;
 }
@@ -1754,8 +1786,7 @@ static int start_send(json_object *a, int wait, char id[9], char **pane_out, int
             free(pane);
             return fail(res, rerr);
         }
-        new_id(id);
-        track(id, wait);
+        if (track(id, wait, &rerr) < 0) { free(pane); return fail(res, rerr); }
         track_to(id, pane);
     }
     char *tname = pane_name(pane);   /* the real name, not the alias "parent" */
@@ -1798,15 +1829,10 @@ static int tool_send(json_object *a, char **res) {
     return r;
 }
 
-/* Store a reply as history in the sender's project, and its insights in the replier's.
- * ponytail: a reply retried after a failed delivery is stored again; the librarian merges duplicates. */
-static void remember_reply(const char *id, const char *to, const char *sender, const char *text, json_object *a) {
+/* Store reply history in the sender's project and insights in the recipient's. */
+static void remember_reply(const char *id, const char *to, const char *sender, const char *scope, const char *text, json_object *a) {
     char *me = pane_name(to), *them = pane_name(sender), *title = fmt("reply %s %s→%s", id, me ? me : "?", them ? them : "?");
-    char opt[48];
-    snprintf(opt, sizeof opt, "@cntctr_scope_%s", id);
-    char *scope = sopt_get(opt);
     log_history_in(sender, scope, title, text);
-    free(scope);
     json_object *ins = NULL;
     char *err = NULL;
     sqlite3 *db = json_object_object_get_ex(a, "insights", &ins) && json_object_is_type(ins, json_type_array) ? kb(&err) : NULL;
@@ -1851,38 +1877,144 @@ static void mail_answered(const char *task) {
     sqlite3_close(db);
 }
 
+static int task_gate_flag(sqlite3 *db, const char *task, const char *column);
+
 static int tool_reply(json_object *a, char **res) {
     const char *id = sarg(a, "id"), *text = sarg(a, "text");
     if (need(res, a, "reply", (const char *const[]){"id", "text", NULL}, "{\"id\":\"1a2b3c4d\",\"text\":\"done\"}")) return 1;
-    char opt[48], buf[40], *sender = NULL, *to, *waiting, *err;
+    if (strlen(id) != 8 || strspn(id, "0123456789abcdef") != 8) return fail(res, fmt("unknown id %s", id));
+    char opt[48], buf[40], *err = NULL;
     snprintf(opt, sizeof opt, "@cntctr_from_%s", id);
-    if (strlen(id) != 8 || strspn(id, "0123456789abcdef") != 8 || !(sender = sopt_get(opt)))
-        return fail(res, fmt("unknown id %s", id));
-    snprintf(opt, sizeof opt, "@cntctr_to_%s", id);
-    to = sopt_get(opt);
-    remember_reply(id, to, sender, text, a);
-
-    /* Write the buffer before checking the wait flag; wait_tasks clears the flag
-     * before claiming. That ordering means no reply is lost. */
+    /* Keep the buffer private until its acceptance is recorded. */
     snprintf(buf, sizeof buf, "cntctr-reply-%s", id);
-    if ((err = TMUXE(text, "load-buffer", "-b", buf, "-"))) {
-        free(sender);
-        free(to);
-        return fail(res, err);
+    int lock = lock_pane(buf, &err);
+    if (lock < 0) return fail(res, err);
+    char *sender = sopt_get(opt);
+    snprintf(opt, sizeof opt, "@cntctr_to_%s", id);
+    char *to = sopt_get(opt), *scope = NULL;
+    char *key = reply_key(id);
+    sqlite3 *db = kb(&err);
+    sqlite3_stmt *st = NULL;
+    json_object *saved = NULL, *payload = NULL, *insights = NULL;
+    int rc = 0;
+    if (!db) goto done;
+    char *receipt = kb_meta_get(db, key);
+    if (receipt) {
+        saved = json_tokener_parse(receipt);
+        free(receipt);
+        if (!sarg(saved, "pane")) {
+            err = fmt("could not read reply receipt for task %s", id);
+            goto done;
+        }
     }
+    if (!sender && !saved) {
+        err = fmt("unknown id %s", id);
+        goto done;
+    }
+    if (saved && (!to || !*to)) {
+        free(to);
+        to = strdup(sarg(saved, "pane"));
+    }
+    if (!to || !*to) {
+        err = fmt("task %s has no tracked recipient yet; retry from the recipient pane", id);
+        goto done;
+    }
+    if (!*caller_pane) {
+        err = fmt("task %s: pass from=<recipient agent name> when replying outside tmux", id);
+        goto done;
+    }
+    if (strcmp(caller_pane, to) != 0) {
+        err = fmt("task %s was sent to another pane; reply from the recipient pane", id);
+        goto done;
+    }
+
+    payload = json_object_new_object();
+    json_object_object_add(payload, "pane", json_object_new_string(to));
+    json_object_object_add(payload, "text", json_object_new_string(text));
+    if (json_object_object_get_ex(a, "insights", &insights) &&
+        json_object_is_type(insights, json_type_array) && json_object_array_length(insights))
+        json_object_object_add(payload, "insights", json_object_get(insights));
+    if (saved) {
+        int accepted = barg(saved, "accepted");
+        json_object_object_del(saved, "accepted");
+        if (!json_object_equal(saved, payload)) {
+            err = accepted ? fmt("task %s already answered", id) :
+                fmt("task %s has a pending reply. Retry it with the original text and insights", id);
+            goto done;
+        }
+        if (accepted) goto done;
+        if (!sender) {
+            err = fmt("task %s is no longer tracked. Could not confirm reply delivery", id);
+            goto done;
+        }
+    } else {
+        /* Older waiters may still own a buffer from before reply receipts. */
+        if (buffer_exists(buf) && task_gate_flag(db, id, "answered")) {
+            err = fmt("task %s already answered", id);
+            goto done;
+        }
+        const char *wire = json_object_to_json_string_ext(payload, JSON_C_TO_STRING_PLAIN);
+        if (sqlite3_prepare_v2(db, "INSERT INTO meta(k,v) VALUES(?1,?2)", -1, &st, NULL) != SQLITE_OK ||
+            sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(st, 2, wire, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_step(st) != SQLITE_DONE) {
+            err = fmt("could not record reply for task %s: %s", id, sqlite3_errmsg(db));
+            goto done;
+        }
+        sqlite3_finalize(st);
+        st = NULL;
+    }
+
+    snprintf(opt, sizeof opt, "@cntctr_scope_%s", id);
+    scope = sopt_get(opt);
+    /* Publish before checking wait; the waiter clears wait before claiming. */
+    if (!saved || !buffer_exists(buf)) err = TMUXE(text, "load-buffer", "-b", buf, "-");
     snprintf(opt, sizeof opt, "@cntctr_wait_%s", id);
-    if ((waiting = sopt_get(opt))) {   /* sender is blocked in wait_one: wake it */
-        mail_answered(id);   /* the reply is handed on (buffer loaded); a failed reply leaves the task open */
+    if (!err) {
+        char *waiting = sopt_get(opt);
+        if (!waiting) {
+            char *me = pane_name(to);
+            rc = deliver_buffer_locked(buf, id, me && *me ? me : caller_name);
+            free(me);
+            if (rc < 0) err = fmt("delivery failed; reply retained for retry");
+        }
         free(waiting);
-        free(sender);
-        free(to);
-        return ok(res, fmt("ok"));
     }
-    char *me = pane_name(to);
-    int rc = deliver_buffer(buf, id, me && *me ? me : caller_name);
-    if (rc >= 0) mail_answered(id);   /* only a reply that reached the sender (or the board) closes the task */
-    free(me), free(sender), free(to);
-    if (rc < 0) return fail(res, fmt("delivery failed; reply retained for retry"));
+
+    /* Release a known failed claim so the still-open task can take a new answer. */
+    const char *wire = NULL;
+    if (!err) {
+        json_object_object_add(payload, "accepted", json_object_new_boolean(1));
+        wire = json_object_to_json_string_ext(payload, JSON_C_TO_STRING_PLAIN);
+    }
+    const char *settle = wire ? "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)" : "DELETE FROM meta WHERE k=?1";
+    if (sqlite3_prepare_v2(db, settle, -1, &st, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        (wire && sqlite3_bind_text(st, 2, wire, -1, SQLITE_TRANSIENT) != SQLITE_OK) ||
+        sqlite3_step(st) != SQLITE_DONE) {
+        if (err) {
+            char *delivery_err = err;
+            err = fmt("%s. Could not clear the claim for task %s. Retry with the same reply", delivery_err, id);
+            free(delivery_err);
+        } else {
+            err = fmt("could not finalize reply for task %s (%s). Retry with the same reply", id, sqlite3_errmsg(db));
+            free(TMUXE(NULL, "delete-buffer", "-b", buf));
+        }
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    if (!err) {
+        mail_answered(id);
+        remember_reply(id, to, sender, scope, text, a);
+    }
+done:
+    sqlite3_finalize(st);
+    if (db) sqlite3_close(db);
+    json_object_put(saved);
+    json_object_put(payload);
+    free(sender), free(to), free(scope), free(key);
+    close(lock);
+    if (err) return fail(res, err);
     return ok(res, fmt(rc ? "reply is on the board" : "ok"));
 }
 
@@ -1890,6 +2022,8 @@ static int spawn_locked(json_object *a, int wait, char id[9], char **pane_out,
                        char **summary, char **res) {
     const char *harness = sarg(a, "harness"), *name = sarg(a, "name"), *task = sarg(a, "task"), *cwd = sarg(a, "cwd");
     if (need(res, a, "spawn", (const char *const[]){"harness", "name", "task", NULL}, "{\"harness\":\"codex\",\"name\":\"codex-2\",\"task\":\"...\"}")) return 1;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        if (isspace(*p) || iscntrl(*p)) return fail(res, fmt("name must not contain whitespace or control characters"));
     int agy = strcmp(harness, "agy") == 0;
     if (!agy && strcmp(harness, "claude") != 0 && strcmp(harness, "codex") != 0)
         return fail(res, fmt("unknown harness %s", harness));
@@ -1913,8 +2047,8 @@ static int spawn_locked(json_object *a, int wait, char id[9], char **pane_out,
     if (!effort) effort = route_pick(h, t, 1);
     char dir[4096];
     if (!cwd) cwd = getcwd(dir, sizeof dir) ? dir : ".";
-    new_id(id);
-    track(id, wait);
+    char *track_err = NULL;
+    if (track(id, wait, &track_err) < 0) return fail(res, track_err);
     char *env = envelope(id, task, name);
     /* Separate argv entries, so tmux execs the harness without a shell. agy takes
      * its first prompt through -i; claude and codex take it as a plain argument.
@@ -3426,8 +3560,8 @@ static const char TOOLS[] =
     "\"timeout\":{\"type\":\"integer\",\"description\":\"Shared deadline in seconds (default 600)\"},"
     "\"from\":{\"type\":\"string\",\"description\":\"Your agent name when cntctr runs outside your pane\"}},"
     "\"required\":[\"tasks\"]}},"
-    "{\"name\":\"reply\",\"description\":\"Answer a message you received. Use the id from its [cntctr from=... id=...] header. "
-    "Always reply when you finish a task another agent gave you.\","
+    "{\"name\":\"reply\",\"description\":\"Answer a task from its recipient pane using the id in the [cntctr from=... id=...] header. "
+    "Reply once. Identical retries are safe. If your server has no pane, pass from with your agent name.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
     "\"insights\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Facts that stay true after the task, not status or findings that will be fixed; use here instead of a separate note\"},"
     KFROM "},"
