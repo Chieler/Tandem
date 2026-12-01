@@ -85,7 +85,7 @@ See [Requirements](#requirements) and [Install](#install) for Codex, agy and tim
 ## Requirements
 
 - macOS or Linux, with tmux (tested with 3.7c). Run your agents inside tmux.
-- json-c (`brew install json-c`) and SQLite with FTS5.
+- SQLite with FTS5.
 - At least one of `claude`, `codex` and `agy` on `PATH`.
 - [headroom](https://headroom-docs.vercel.app) on `PATH`. Claude and Codex workers
   start as `headroom wrap claude|codex -- <args>`, so their API calls go through the

@@ -237,7 +237,12 @@ for name in ('hook_codex','hook_partial'):
     data=log.read_bytes() if log.exists() else b''
     check(('U4' if name=='hook_codex' else 'U5')+' full envelope delivered',b'[cntctr from=' in data and ('complete envelope '+name).encode() in data and b'[cntctr end id=' in data and not result['result'].get('isError'))
 
-cc=subprocess.run(['cc','-std=c11','-I.','-I/opt/homebrew/opt/json-c/include','-o',str(root/'hook-adapter-test'),'tests/hook_adapter_test.c','hooks.c','-L/opt/homebrew/opt/json-c/lib','-ljson-c'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+jsonc='build/json-c/libjson-c.a'
+cc=subprocess.run(['make','--no-print-directory',jsonc],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+if not cc.returncode:
+    cc=subprocess.run(['cc','-std=c11','-I.','-Ivendor','-o',str(root/'hook-adapter-test'),
+                       'tests/hook_adapter_test.c','hooks.c',jsonc,'-lm'],
+                      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
 if cc.returncode:
     print('FAIL: adapter test build',cc.stderr.decode(),flush=True);failures+=1
 else:

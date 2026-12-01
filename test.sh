@@ -3002,8 +3002,11 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-    local jsonc qjs_objs="" qf
-    jsonc=$(brew --prefix json-c 2>/dev/null || echo /usr/local)
+    local qjs_objs="" qf
+    if ! make --no-print-directory build/json-c/libjson-c.a; then
+        bad "race could not build vendored json-c"
+        return 1
+    fi
     for qf in dtoa libregexp libunicode quickjs; do
         if [ -f "build/qjs/$qf.o" ]; then
             qjs_objs="$qjs_objs build/qjs/$qf.o"
@@ -3012,8 +3015,8 @@ EOF
             qjs_objs="$qjs_objs $TMPD/qjs_$qf.o"
         fi
     done
-    if ! "${CC:-cc}" -std=c11 -O1 -pthread -I. -Ivendor/quickjs -I"$jsonc/include" -o "$TMPD/race_driver" \
-        "$TMPD/race_driver.c" kb.c fleet.c hooks.c usage.c code_schema.c code_js.c code_mcp.c code_daemon.c $qjs_objs -L"$jsonc/lib" -ljson-c -lsqlite3 -lm; then
+    if ! "${CC:-cc}" -std=c11 -O1 -pthread -I. -Ivendor -Ivendor/quickjs -o "$TMPD/race_driver" \
+        "$TMPD/race_driver.c" kb.c fleet.c hooks.c usage.c code_schema.c code_js.c code_mcp.c code_daemon.c $qjs_objs build/json-c/libjson-c.a -lsqlite3 -lm; then
         bad "race could not build the Stop driver"
         return 1
     fi

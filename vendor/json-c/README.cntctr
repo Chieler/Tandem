@@ -1,0 +1,15 @@
+This copy is based on json-c-0.19-20260627 (aa716cd8d663c976b99b0f30f102ee1d8ef63146).
+https://github.com/json-c/json-c
+
+The upstream commits were applied in this order.
+
+- f291fa81c6f21d925ea771a8cca597f5886309cc (free containers in release builds)
+- 3aa996b5b6bd96c29f2c6da98da33c3fb3d13038 (call userdata destructor once)
+- 0c3a5a1994ed6b5957d2e878fc1298ce9aa09b3f (clear userdata before traversal)
+- 69be99ef8e99d811d7810bdf75864ae800a67e50 (preserve json_object_put return values)
+
+This copy contains the library sources and headers from upstream's default
+CMake build and the upstream COPYING file. json.h is CMake's generated public
+header. config.h and json_config.h are the build settings for macOS and Linux,
+including atomic reference counts. The Makefile compiles json-c directly, so
+CMake is only needed to regenerate or check upstream build settings.
