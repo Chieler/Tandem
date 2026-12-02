@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end tests for cntctr. Runs against a private tmux server, never yours.
-set -u
+set -u -o pipefail
 BIN=$(cd "$(dirname "${BIN:-./cntctr}")" && pwd)/$(basename "${BIN:-./cntctr}")
 if [ "${ONLY:-}" = cli ]; then BIN="$BIN" exec bash "$(dirname "$0")/test-cli.sh"; fi
 TMPD=$(mktemp -d /tmp/fa.XXXX) || exit 1
@@ -71,7 +71,7 @@ trap 't kill-server 2>/dev/null; sq "$CNTCTR_DB" "select review_root from tools 
 trap 'exit 130' INT
 trap 'exit 143' TERM
 t kill-server 2>/dev/null
-t new-session -d -s test -x 200 -y 50 cat
+t new-session -d -s test -x 200 -y 50 cat || exit 1
 export TMUX="$(t display -p '#{socket_path}'),0,0"
 
 pass=0 fail=0
@@ -89,7 +89,7 @@ rpc() { printf '%s\n' "$@" | "$BIN"; }
 # session <pane> <n> <line>...: run one cntctr as <pane>'s agent and keep its stdin
 # open until it has printed <n> lines, like a harness that waits for its answers
 session() {
-    local pane=$1 n=$2 fifo
+    local pane=$1 n=$2 fifo rc
     shift 2
     fifo=$(mktemp -u "$TMPD/fifo.XXXXXX")
     mkfifo "$fifo"
@@ -100,8 +100,11 @@ session() {
             case ${SKIP:+$l} in '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}') ;; *) printf '%s\n' "$l"; n=$((n - 1)) ;; esac
         done
         exec 3>&-
+        [ "$n" -eq 0 ]
     }
+    rc=$?
     rm -f "$fifo"
+    return "$rc"
 }
 # Fixture panes mostly have no parent, so since F9 the shared call sends with cross=true and lists with all=true: the tests are about
 # something else. STRICT=1 (see scall) sends the arguments as given; the F9 tests use it.
@@ -119,10 +122,11 @@ call_raw() {
 scall() { STRICT=1 call "$@"; }
 call() {
     # a one-call session stands in for the agent's long-lived MCP server: it sets @cntctr_srv to its own pid and exits, so the pane is put back to the test shell's pid
-    local out
-    out=$(call_raw "$@")
+    local out rc
+    out=$(call_raw "$@"); rc=$?
     case $1 in %*) t set -p -t "$1" @cntctr_srv $$ 2>/dev/null ;; esac
     printf '%s\n' "$out"
+    return "$rc"
 }
 rawtxt() { printf '%s' "$1" | jq -r '.result.content[0].text'; }
 notice() { printf '%s' "$1" | jq -r '.result.content[1].text // empty'; }
@@ -132,7 +136,7 @@ iserr() { printf '%s' "$1" | jq -r '.result.isError'; }
 screen() { t capture-pane -p -J -t "$1"; }
 # expect_screen <description> <pane> <text>: pass once the pane shows <text> (waits up to 5 s)
 expect_screen() {
-    for _ in $(seq 50); do screen "$2" | grep -qF -- "$3" && { ok_; return; }; sleep 0.1; done
+    for _ in $(seq 50); do screen "$2" | grep -F -- "$3" >/dev/null && { ok_; return; }; sleep 0.1; done
     bad "$1" "  pane $2 never showed: $3"
 }
 # daemon_start <pane>: a long-lived cntctr as <pane>'s agent; daemon_send <line>; daemon_stop
@@ -434,16 +438,24 @@ if [ "${ONLY:-}" = hooks ]; then
 fi
 
 # U28 (hooks install/remove/status) and the gather wait=false board wording: run alone with ONLY=u28 or ONLY=gboard, and in the full suite
-u28_run() {
-    local out p=0 f=0
-    out=$(python3 tests/hooks_step3.py "$BIN" "$TMPD" 2>&1)
-    printf '%s\n' "$out" | grep -v ' passed, '
-    case $out in *' passed, '*) p=$(printf '%s\n' "$out" | sed -n 's/^\([0-9]*\) passed.*/\1/p'); f=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9]*\) failed$/\1/p') ;; *) f=1 ;; esac
-    pass=$((pass + p)); fail=$((fail + f))
+count_suite() {
+    local label=$1 out rc summary counts='^([0-9]+) passed, ([0-9]+) failed$'
+    shift
+    out=$("$@" 2>&1); rc=$?
+    printf '%s\n' "$out" | grep -vE "$counts"
+    summary=${out##*$'\n'}
+    if [[ $summary =~ $counts ]]; then
+        pass=$((pass + BASH_REMATCH[1]))
+        fail=$((fail + BASH_REMATCH[2]))
+        [ "$rc" -eq 0 ] || [ "${BASH_REMATCH[2]}" -ne 0 ] || bad "$label exited $rc after reporting success"
+    else
+        bad "$label did not report a result (exit $rc)"
+    fi
 }
+u28_run() { count_suite "U28 hook harness" python3 tests/hooks_step3.py "$BIN" "$TMPD"; }
 # F9: agents only task agents they own. list shows owner and directory, and by default only the caller's own spawn tree (root);
 # send, gather and kill refuse any other agent unless cross=true. Run alone with ONLY=f9.
-has_pane() { t list-panes -a -F '#{pane_id}' | grep -qx "$1"; }
+has_pane() { t list-panes -a -F '#{pane_id}' | grep -x "$1" >/dev/null; }
 f9_run() {
     local C W PAR SIB USR OW dirs out txt_ before after n all_n vis_n
     dirs="$(realpath "$TMPD")"; mkdir -p "$HOME/proj" "$dirs/elsewhere"
@@ -794,8 +806,8 @@ EOF
         for _ in $(seq 50); do [ "$(t display -p -t "$U_A" '#{bracket_paste_flag}')" = 1 ] && break; sleep 0.1; done
         r=$(call "$U_P" send '{"to":"u_raw","text":"safe first\nsafe second"}')
         check "U26 bracketed send succeeds" "$(txt "$r")" "sent id="
-        sleep 0.2
-        python3 - "$TMPD/u26.log" <<'EOF' && ok_ || bad "U26 received one bracketed message"
+    waitfor "U26 reader receives the submitted line" '[ "$(tail -c 7 "$TMPD/u26.log")" = "$(printf "\033[201~\r")" ]'
+    python3 - "$TMPD/u26.log" <<'EOF' && ok_ || bad "U26 received one bracketed message"
 import sys
 s = open(sys.argv[1], 'rb').read()
 assert s.count(b'\x1b[200~') == 1 and s.count(b'\x1b[201~') == 1 and b'safe first\rsafe second' in s
@@ -1088,13 +1100,13 @@ u24_run() {
     rm -f "$U24_CAPTURE_LOG"
 
     local first_pane; first_pane=$(echo "$panes" | awk '{print $1}')
-    local start_ms end_ms elapsed out
-    start_ms=$(python3 -c "import time; print(int(time.time()*1000))")
-    out=$(PATH="$TMPD/tmux-fixtures:$PATH" call_raw "$first_pane" list '{}')   # not call: its restore of @cntctr_srv is test bookkeeping, not part of the answer time
-    end_ms=$(python3 -c "import time; print(int(time.time()*1000))")
-    elapsed=$((end_ms - start_ms))
-
-    check "U24 list answers in under 1 s" "$((elapsed < 1000))" 1
+    local TIMEFORMAT='%3R' elapsed out
+    # Measure the list RPC without the pane-tag restoration performed by call.
+    { time out=$(PATH="$TMPD/tmux-fixtures:$PATH" call_raw "$first_pane" list '{}') 2>&3; } 3>&2 2>"$TMPD/u24.time"
+    elapsed=$(<"$TMPD/u24.time")
+    awk -v elapsed="$elapsed" 'BEGIN { exit !(elapsed ~ /^[0-9]+[.][0-9]+$/ && elapsed < 1) }' &&
+        ok_ || bad "U24 list took ${elapsed}s, expected under 1s"
+    same "U24 list succeeds" "$(iserr "$out")" false
     local captures=0
     [ -f "$U24_CAPTURE_LOG" ] && captures=$(wc -l < "$U24_CAPTURE_LOG" | tr -d ' ')
     same "U24 zero capture-pane calls for 32 hook agents" "$captures" 0
@@ -1236,7 +1248,7 @@ u5p1_run() {
     check "U13 the context holds the tail of the body" "$ctx" TAILMARK
     check "U13 the context holds the reply instruction in the tail" "$ctx" "[cntctr end id=b0000001]"
     refute "U13 the middle of the body is not in the context" "$ctx" MIDMARK
-    path=$(printf '%s' "$ctx" | grep -o "$HOME/[^ ]*" | head -1)
+    path=$(printf '%s' "$ctx" | grep -o "$HOME/[^ ]*" | sed -n '1p')
     check "U13 the context names a file under the cache directory" "$path" "/.cache/cntctr/"
     check "U13 the file holds the whole body" "$(cat "$path" 2>/dev/null | grep -c MIDMARK)" 1
     same "U13 the file holds the whole envelope" "$(wc -c < "$path" 2>/dev/null | tr -d ' ')" "$(mail_text b0000001 "$body" | wc -c | tr -d ' ')"
@@ -1676,6 +1688,7 @@ wait_mstate() {
 mailid() { sqx "$CNTCTR_DB" "SELECT post FROM mail WHERE task='$1' ORDER BY post DESC LIMIT 1"; }
 
 u5p3_run() {
+    local started=$SECONDS
     local S S2 P Q N R W id id2 task task2 ans before after lines ctx
     S=$(newpane u5_snd); S2=$(newpane u5_snd2)
 
@@ -1762,6 +1775,7 @@ EOF
     out=$(txt "$(call "$S" send '{"to":"u5_f1","text":"mail for a busy agent"}')")
     check "U15 send to a busy agent is accepted" "$out" "sent id="
     task=${out#sent id=}; id=$(mailid "$task")
+    sleep 0.5
     same "U15 nothing is typed into the pane of a busy agent" "$(screen "$P")" "$before"
     same "U15 the mail waits, uncounted" "$(mstate "$id")" "pending/0/0"
     ans=$(c_stop "$P")
@@ -1778,6 +1792,7 @@ EOF
     before=$(screen "$Q")
     out=$(txt "$(call "$S" send '{"to":"u5_f2","text":"mail for a busy agy"}')")
     task=${out#sent id=}; id=$(mailid "$task")
+    sleep 0.5
     same "U15 agy: nothing is typed into a busy agent" "$(screen "$Q")" "$before"
     ans=$(a_stop "$Q" NO_TOOL_CALL)
     same "U15 agy: the Stop hook continues the turn" "$(printf '%s' "$ans" | jq -r '.decision')" continue
@@ -1787,6 +1802,7 @@ EOF
     c_perm "$P" >/dev/null
     before=$(screen "$P")
     call "$S" send '{"to":"u5_f3","text":"mail during a permission prompt"}' >/dev/null
+    sleep 0.5
     same "U15 nothing is typed while a permission event is the last event" "$(screen "$P")" "$before"
     P=$(hk_agent claude u5_f4)
     t send-keys -t "$P" "* Working (12s * esc to interrupt)" Enter
@@ -1794,6 +1810,7 @@ EOF
     before=$(screen "$P")
     out=$(txt "$(call "$S" send '{"to":"u5_f4","text":"mail for a screen that says busy"}')")
     task=${out#sent id=}; id=$(mailid "$task")
+    sleep 0.5
     same "U15 nothing is typed when the screen says busy although the event says idle" "$(screen "$P")" "$before"
     same "U15 the wake is not left reserved" "$(sqx "$CNTCTR_DB" "SELECT wake_reserved FROM hook_sessions WHERE pane='$P'")" 0
     same "U15 the mail waits" "$(mstate "$id")" "pending/0/0"
@@ -1909,6 +1926,7 @@ EOF
     daemon_stop
     ans=$(c_prompt "$P" "$(pointer "$id")")
     check "exhausted wake can still attach its first body" "$(ctx_c "$ans")" "unconsumed wake budget"
+    printf 'u5p3 elapsed %ss\n' "$((SECONDS - started))"
 }
 
 # list_call: the long-lived server (daemon_start) learns its agent's identity, which starts its mail retry thread
@@ -2287,11 +2305,17 @@ f6_1() {
     t2 new-session -d -s shared -c "$shared_dir" cat
     sock2=$(t2 display -p '#{socket_path}')
     U=$(t2 display -p '#{pane_id}')
+    local after_start
+    after_start=$(( $(t2 display -p '#{start_time}') + 1 ))
+    # Both rows must be newer than the second server. Only the socket differs.
+    sqx "$CNTCTR_DB" "UPDATE posts SET at=$after_start WHERE rowid=$m"
     t2 set -p -t "$U" @cntctr_name f6_shared_name
     t2 set -p -t "$U" @cntctr_srv $$
     ans=$(TMUX="$sock2,0,0" call_raw "$U" list '{}')
+    same "foreign socket list succeeds" "$(iserr "$ans")" false
     refute "foreign socket mail does not count as an unread board post" "$(notice "$ans")" "unread board post"
     ans=$(TMUX="$sock2,0,0" call_raw "$U" board '{}')
+    same "foreign socket board succeeds" "$(iserr "$ans")" false
     refute "recent board hides same-name mail from a different socket" "$(txt "$ans")" "first socket private body"
     same "recent board cannot acknowledge foreign-socket mail" "$(mstate "$m")" "pending/0/0"
     sqx "$CNTCTR_DB" "UPDATE mail SET state='pending', delivered=0, shown=0, presentations=0 WHERE post=$m"
@@ -2299,7 +2323,7 @@ f6_1() {
     # Run its retry watcher and wait for an eligible control to prove the scan ran.
     local first_socket retry_control wake_control
     first_socket=$(t display -p '#{socket_path}')
-    retry_control=$(mailput "$W" f6a00003 "$(mail_text f6a00003 'second socket retry control')" 0)
+    retry_control=$(mailput "$W" f6a00003 "$(mail_text f6a00003 'second socket retry control')" 0 "$after_start")
     sqx "$CNTCTR_DB" "UPDATE mail SET socket='$sock2',pane='$U' WHERE post=$retry_control"
     TMUX="$sock2,0,0" daemon_start "$U"
     daemon_hello
@@ -2318,7 +2342,7 @@ f6_1() {
     t2 set -p -t "$U" @cntctr_srv $$
     hk claude2 UserPromptSubmit "$U" '{"session_id":"foreign","hook_event_name":"UserPromptSubmit","prompt":"hello"}' >/dev/null
     hk claude2 Stop "$U" '{"session_id":"foreign","hook_event_name":"Stop","stop_hook_active":false}' >/dev/null
-    wake_control=$(mailput "$W" f6a00004 "$(mail_text f6a00004 'second socket wake control')" 0)
+    wake_control=$(mailput "$W" f6a00004 "$(mail_text f6a00004 'second socket wake control')" 0 "$after_start")
     sqx "$CNTCTR_DB" "UPDATE mail SET socket='$sock2',pane='$U' WHERE post=$wake_control"
     t2 set -p -t "$U" @cntctr_srv $$
     TMUX="$sock2,0,0" daemon_start "$U"
@@ -2440,7 +2464,7 @@ EOF2
     same "F3 the receiver's pane is in copy-mode" "$(t display -p -t "$R" '#{pane_in_mode}')" 1
     r=$(call "$S" send '{"to":"f6_rd","text":"first line\nsecond line"}')
     check "F3 the send succeeds" "$(txt "$r")" "sent id="
-    sleep 0.3
+    waitfor "F6 reader receives the submitted line" '[ "$(tail -c 7 "$TMPD/f6_3.log")" = "$(printf "\033[201~\r")" ]'
     same "F3 the pane left copy-mode" "$(t display -p -t "$R" '#{pane_in_mode}')" 0
     python3 - "$TMPD/f6_3.log" << 'EOF2' && ok_ || bad "F3 the whole text is inside one paste, followed by exactly one Enter"
 import sys
@@ -3080,7 +3104,7 @@ lease_idle_watcher() {
     daemon_hello
     # count from after the hello reply: answering it makes the last startup tmux call
     # (the unread count's @cntctr_seen_ lookup), which a fixed sleep misses on a busy machine
-    for _ in $(seq 300); do jq -e 'select(.id == 2)' "$DOUT" >/dev/null 2>&1 && break; sleep 0.1; done
+    waitfor "idle watcher answers list" 'jq -e "select(.id == 2 and .result.isError == false)" "$DOUT" >/dev/null 2>&1'
     before=$(wc -l < "$log")
     sleep 6   # the idle poll is capped at 4 intervals (4 s here); wait past one capped wake
     same "idle watcher makes no tmux calls across a capped idle wake" "$(wc -l < "$log")" "$before"
@@ -3788,7 +3812,8 @@ rc = p.wait()
 print(f"RC={rc} OUT={buf.decode('utf-8', 'replace')}")
 PY
     )
-    refute "code-kb cli_admin_guard refuses codex ancestor even with PTY" "$out" "RC=0 "
+    check "code-kb cli_admin_guard refuses codex ancestor even with PTY" "$out" "RC=1 OUT="
+    check "code-kb PTY refusal names codex" "$out" "codex"
     check "code-kb cli_admin_guard names codex ancestor" "$out" "codex"
 
     # Destructive prompt for human-rule server replace/remove (non-TTY refused, PTY y succeeds)
@@ -5648,7 +5673,8 @@ print(json.dumps({
     same "code-mcp all-busy s1 fails" "$(printf '%s' "$out" | jq -r '.is_error' 2>/dev/null)" "true"
     check "code-mcp all-busy error names CNTCTR_CODE_MAX_SERVERS" "$(printf '%s' "$out" | jq -r '.result // ""' 2>/dev/null)" "CNTCTR_CODE_MAX_SERVERS"
     : > "$d/p7/b.go"
-    wait "$b2_job" "$b3_job"
+    wait "$b2_job" || bad "b2_job exited unsuccessfully"
+    wait "$b3_job" || bad "b3_job exited unsuccessfully"
     _cm_stop "$d/p7/kb.db"
 
     # 8. Idle eviction (CNTCTR_CODE_IDLE_SEC=1), concurrent run cap (CNTCTR_CODE_MAX_RUNS=2), daemon queue cap (CNTCTR_CODE_DAEMON_QUEUE_BYTES)
@@ -5688,7 +5714,8 @@ print(json.dumps({
     same "code-mcp 3rd concurrent run rejected under CNTCTR_CODE_MAX_RUNS=2" "$((rc != 0))" 1
     check "code-mcp max-runs error names CNTCTR_CODE_MAX_RUNS" "$out" "CNTCTR_CODE_MAX_RUNS"
     : > "$d/p8/r.go"
-    wait "$r1_job" "$r2_job"
+    wait "$r1_job" || bad "r1_job exited unsuccessfully"
+    wait "$r2_job" || bad "r2_job exited unsuccessfully"
     _cm_stop "$d/p8/kb.db"
 
     # Daemon-wide reply queue cap: CNTCTR_CODE_DAEMON_QUEUE_BYTES=65536
@@ -5837,8 +5864,8 @@ print(json.dumps({
     # Release barrier: fake-mcp mutates echo.msg -> integer, emits notifications/tools/list_changed,
     # and returns old tools/list (echo.msg=string) so CTRL_CALL runs ahead of CTRL_REFRESH!
     : > "$d/p10/lcbar.go"
-    wait "$lc_disc_job" || true
-    wait "$lc_call_job" || true
+    wait "$lc_disc_job" || bad "code-mcp concurrent rediscover exited unsuccessfully"
+    wait "$lc_call_job" || bad "code-mcp concurrent stale call exited unsuccessfully"
     out=$(/bin/cat "$d/p10/lc_call.out")
     same "code-mcp CODE-MCP-01 list_changed between enqueue and send rejected stale echo" "$(printf '%s' "$out" | jq -r '.is_error' 2>/dev/null)" "true"
     check "code-mcp CODE-MCP-01 stale echo error mentions integer schema" "$(printf '%s' "$out" | jq -r '.result // ""' 2>/dev/null)" "integer"
@@ -6265,7 +6292,7 @@ EOF
     same "code-admin revoke barrier reached" "$(_ca_wait_file "$d/br.ready" && echo yes || echo no)" yes
     _ca_q "UPDATE code_grants SET granted_by='human' WHERE server='fkh' AND tool_pattern='ping'" >/dev/null
     : > "$d/br.go"
-    wait "$br_job"
+    wait "$br_job" || bad "code-admin concurrent revoke exited unsuccessfully"
     same "code-admin revoke of a rule that turned human before commit is refused" "$(_ca_isc "$(cat "$d/br.out")")" err
     check "code-admin revoke refusal says a human set the rule" "$(txt "$(cat "$d/br.out")")" "a human set this rule"
     same "code-admin the now-human rule survived the racing revoke" "$(_ca_q "SELECT count(*) FROM code_grants WHERE server='fkh' AND tool_pattern='ping'")" 1
@@ -6462,7 +6489,7 @@ EOF
     out=$(_ca_mcp "$orchQ" code_grant '{"server":"fk","tool_pattern":"nuke","level":"allow"}')
     same "code-admin destructive allow by orchestrator is not applied" "$(_ca_q "SELECT count(*) FROM code_grants WHERE tool_pattern='nuke' AND project='$projQs'")" 0
     check "code-admin escalation names the human terminal" "$(txt "$out")" "Run in your own terminal"
-    cmdline=$(txt "$out" | sed -n 's/^  \(cd .*\)$/\1/p' | head -n 1)
+    cmdline=$(txt "$out" | sed -n 's/^  \(cd .*\)$/\1/p' | sed -n '1p')
     check "code-admin escalation command is cd && cntctr code grant" "$cmdline" "cntctr code grant 'fk.nuke' allow"
     check "code-admin escalation shell-quotes the apostrophe path" "$cmdline" "proj'\\''s dir"
     check "code-admin escalation posted to the board" "$(txt "$(_ca_mcp "$orchQ" board '{}')")" "cntctr code grant"
@@ -6518,7 +6545,8 @@ EOF
     out=$(_ca_pty y "$d/projA" "$BIN" code policy destructive-orchestrator escalate)
     check "code-admin policy back to escalate" "$out" "RC=0"
     out=$(_ca_pty y "$d/projA" "$BIN" code policy destructive-orchestrator bogus)
-    refute "code-admin policy rejects unknown value" "$out" "RC=0"
+    check "code-admin policy rejects unknown value with exit 2" "$out" "RC=2 PROMPTED=0"
+    check "code-admin policy refusal explains valid values" "$out" "usage: cntctr code policy destructive-orchestrator <escalate|allow>"
 
     # 9. CLI replace/revoke of human rules needs TTY y/N, and daemon-independent persistence
     out=$(_ca_cli "$d/projA" revoke fake.write_item); rc=$?
@@ -7015,7 +7043,11 @@ case $task in *toolcheck*)
     exec cat ;;
 esac
 id=$(printf '%s\n' "$task" | sed -n 's/^\[cntctr from=[^ ]* id=\([0-9a-f]\{8\}\)\]$/\1/p')
-sleep 0.5                                            # real harnesses take seconds to start
+[ -n "$id" ] || exec cat
+for _ in $(seq 100); do
+    [ "$(tmux show -sqv "@cntctr_to_$id")" = "$CNTCTR_PANE" ] && break
+    sleep 0.05
+done
 printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"id":"%s","text":"done %s"}}}\n' \
     "$INIT" "$id" "$id" | "$BIN" >/dev/null
 exec cat
@@ -7100,7 +7132,11 @@ AGYQ=$(newpane st-agyq sh -c 'printf "%s\n" "Individual quota reached. Resets in
 AGYT=$(newpane st-agyt sh -c 'printf "%s\n" "? for shortcuts     Gemini 3.8 Flash * high * 1 task(s) * /tasks"; exec cat')
 OLD=$(newpane st-old sh -c 'printf "%s\n" "Usage limit reached"; seq 1 30; exec cat')
 IDLE=$(newpane st-idle)
-sleep 0.5
+expect_screen "status busy fixture is ready" "$BUSY" "esc to interrupt"
+expect_screen "status limited fixture is ready" "$LIM" "10:40pm"
+expect_screen "status agy quota fixture is ready" "$AGYQ" "143h57m55s"
+expect_screen "status agy tasks fixture is ready" "$AGYT" "/tasks"
+expect_screen "status old limit fixture is ready" "$OLD" "30"
 out=$(txt "$(call "$IDLE" list '{}')")
 check "list shows busy" "$out" "st-busy test $BUSY alive busy"
 check "list shows limited" "$out" "st-lim test $LIM alive limited"
@@ -7112,7 +7148,7 @@ check "limit text above the last 15 lines is ignored" "$out" "st-old test $OLD a
 check "list shows idle time" "$out" "st-idle test $IDLE alive idle idle="
 PERM=$(newpane st-perm sh -c 'printf "%s\n" "Do you want to proceed?"; exec cat')
 PEND=$(newpane st-pend 'stty -echo; cat')
-sleep 0.5
+expect_screen "status permission fixture is ready" "$PERM" "Do you want to proceed?"
 pid=$(txt "$(call "$IDLE" send '{"to":"st-pend","text":"pending"}')" | sed 's/sent id=//')
 out=$(txt "$(call "$IDLE" list '{}')")
 check "list shows permission" "$out" "st-perm test $PERM alive permission"
@@ -7137,7 +7173,8 @@ RACE=$(newpane race 'stty -echo; cat')
 CNTCTR_ENTER_DELAY_MS=1500 call "$A" send '{"to":"race","text":"race first"}' > "$TMPD/race-a" & race_a=$!
 expect_screen "first concurrent message pasted" "$RACE" "race first"
 CNTCTR_ENTER_DELAY_MS=1500 call "$B" send '{"to":"race","text":"race second"}' > "$TMPD/race-b" & race_b=$!
-wait "$race_a" "$race_b"
+wait "$race_a" || bad "race_a exited unsuccessfully"
+wait "$race_b" || bad "race_b exited unsuccessfully"
 check "first concurrent send succeeded" "$(txt "$(cat "$TMPD/race-a")")" "sent id="
 check "second concurrent send succeeded" "$(txt "$(cat "$TMPD/race-b")")" "sent id="
 same "concurrent messages submitted separately" "$(screen "$RACE" | grep -c '^\[cntctr from=')" 2
@@ -7196,19 +7233,19 @@ expect_screen "reply text lands in sender pane" "$S" "async answer"
 out=$(call "$B" reply "{\"id\":\"$id\",\"text\":\"again\"}")
 same "second reply to same id rejected" "$(txt "$out")" "task $id already answered"
 
-call "$S" send '{"to":"b","text":"blocking question","wait":true,"timeout":10}' > "$TMPD/block" &
+call "$S" send '{"to":"b","text":"blocking question","wait":true,"timeout":10}' > "$TMPD/block" & block_pid=$!
 expect_screen "blocking send delivered" "$B" "blocking question"
 want=$'multi\nline "quoted" back\\slash ünï'
 call "$B" reply "$(jq -nc --arg id "$(lastid "$B")" --arg text "$want" '{id:$id,text:$text}')" >/dev/null
-wait
+wait "$block_pid" || bad "blocking send process failed"
 same "blocking send returns the exact reply" "$(txt "$(cat "$TMPD/block")")" "$want"
 refute "blocking reply not also typed into sender" "$(screen "$S")" "back\\slash"
 
-call "$S" send '{"to":"b","text":"send me a lot","wait":true,"timeout":10}' > "$TMPD/big" &
+call "$S" send '{"to":"b","text":"send me a lot","wait":true,"timeout":10}' > "$TMPD/big" & big_pid=$!
 expect_screen "big request delivered" "$B" "send me a lot"
 big=$(head -c 100000 /dev/zero | tr '\0' x)
 call "$B" reply "$(jq -nc --arg id "$(lastid "$B")" --arg text "$big" '{id:$id,text:$text}')" >/dev/null
-wait
+wait "$big_pid" || bad "100 KB blocking send process failed"
 got=$(txt "$(cat "$TMPD/big")")
 same "100 KB reply round-trips" "${#got}" 100000
 
@@ -7224,12 +7261,12 @@ C=$(newpane c)
 session "$S" 3 "$INIT" \
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send","arguments":{"to":"b","text":"first of two","wait":true,"timeout":10,"cross":true}}}' \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send","arguments":{"to":"c","text":"second of two","wait":true,"timeout":10,"cross":true}}}' \
-    > "$TMPD/pair" &
+    > "$TMPD/pair" & pair_pid=$!
 expect_screen "first concurrent send delivered" "$B" "first of two"
 expect_screen "second concurrent send delivered" "$C" "second of two"
 call "$C" reply "{\"id\":\"$(lastid "$C")\",\"text\":\"answer two\"}" >/dev/null
 call "$B" reply "{\"id\":\"$(lastid "$B")\",\"text\":\"answer one\"}" >/dev/null
-wait
+wait "$pair_pid" || bad "pair of blocking sends process failed"
 same "concurrent call 2" "$(jq -r 'select(.id==2) | .result.content[0].text' "$TMPD/pair")" "answer one"
 same "concurrent call 3" "$(jq -r 'select(.id==3) | .result.content[0].text' "$TMPD/pair")" "answer two"
 
@@ -7305,9 +7342,13 @@ expect_screen "answer claimed before cancel reaches pane" "$S" "before cancel"
 expect_screen "answer after cancel reaches pane" "$S" "after cancel"
 
 # wait=false returns ids at once; replies arrive in the pane
-start=$(date +%s)
-gather=$(txt "$(call "$S" gather '{"tasks":[{"kind":"send","to":"ga","text":"async one"}],"wait":false,"timeout":5}')")
-[ $(( $(date +%s) - start )) -lt 3 ] && ok_ || bad "async gather returns at once"
+TIMEFORMAT='%3R'
+{ time out=$(call "$S" gather '{"tasks":[{"kind":"send","to":"ga","text":"async one"}],"wait":false,"timeout":15}') 2>&3; } 3>&2 2>"$TMPD/async-gather.time"
+elapsed=$(<"$TMPD/async-gather.time")
+awk -v elapsed="$elapsed" 'BEGIN { exit !(elapsed ~ /^[0-9]+[.][0-9]+$/ && elapsed < 3) }' &&
+    ok_ || bad "async gather took ${elapsed}s, expected under 3s"
+same "async gather succeeds" "$(iserr "$out")" false
+gather=$(txt "$out")
 same "async gather status" "$(printf '%s' "$gather" | jq -r '.results[0].status')" sent
 same "async gather is not complete" "$(printf '%s' "$gather" | jq -r '.complete')" false
 expect_screen "async gather dispatched" "$GA" "async one"
@@ -7352,12 +7393,12 @@ call "$B" reply "{\"id\":\"$(lastid "$B")\",\"text\":\"answer after exit\"}" >/d
 expect_screen "reply after leader's server exits lands in its pane" "$R" "answer after exit"
 
 D=$(newpane d)
-call "$S" send '{"to":"d","text":"never answered","wait":true,"timeout":30}' > "$TMPD/dead" &
+call "$S" send '{"to":"d","text":"never answered","wait":true,"timeout":30}' > "$TMPD/dead" & dead_pid=$!
 expect_screen "delivered to d" "$D" "never answered"
 # the paste echoes before Enter is sent; cat printing the hint line again means Enter landed
 for _ in $(seq 50); do [ "$(screen "$D" | grep -c 'when done')" -ge 2 ] && break; sleep 0.1; done
 t kill-pane -t "$D"
-wait
+wait "$dead_pid" || bad "dead-worker send process failed"
 out=$(cat "$TMPD/dead")
 check "worker exit ends blocking send" "$(txt "$out")" "agent d exited before replying (id="
 same "worker exit is a tool error" "$(iserr "$out")" true
@@ -7417,7 +7458,15 @@ expect_screen "agy gets --settings" "$AGT" "--settings"
 expect_screen "agy trusts its real cwd" "$AGT" "{\"trustedWorkspaces\":[\"$real\"]}"
 expect_screen "claude runs under headroom wrap" "$(txt "$(call "$L" list '{}')" | sed -n 's/^m1 claude \(%[0-9]*\).*/\1/p')" "wrapped:claude"
 expect_screen "codex runs under headroom wrap" "$(txt "$(call "$L" list '{}')" | sed -n 's/^m2 codex \(%[0-9]*\).*/\1/p')" "wrapped:codex"
-if t capture-pane -p -t "$(txt "$(call "$L" list '{}')" | sed -n 's/^m3 agy \(%[0-9]*\).*/\1/p')" | grep -q wrapped; then bad "agy is not wrapped"; else ok_; fi
+agy_list=$(call "$L" list '{}')
+agy_pane=$(txt "$agy_list" | sed -n 's/^m3 agy \(%[0-9]*\).*/\1/p')
+same "list succeeds before checking the agy pane" "$(iserr "$agy_list")" false
+if [ -n "$agy_pane" ] && agy_screen=$(screen "$agy_pane"); then
+    check "agy pane displays its model" "$agy_screen" "--model gemini-4-neon-high"
+    refute "agy bypasses headroom" "$agy_screen" "wrapped:"
+else
+    bad "could not capture the agy pane"
+fi
 pane_of() { txt "$1" | sed 's/.* in \(%[0-9]*\) .*/\1/'; }
 out=$(call "$L" spawn '{"harness":"claude","name":"r1","task":"smoke test: run make test, report the count"}')
 check "router names its choice" "$(txt "$out")" "(light: claude-haiku-5-5 medium)"
@@ -7524,7 +7573,7 @@ call "$KR" note '{"layer":"insight","title":"Other repo fact","summary":"only in
 idx=$(txt "$(call "$KA" recall '{}')")
 check "index lists the project insight" "$idx" "$nid [insight] Enter in copy-mode — send-keys Enter goes to copy-mode; paste a CR instead"
 check "index lists the global skill" "$idx" "[skill] Run the tests — make test runs test.sh under ASan"
-same "project entries come before global ones" "$(printf '%s\n' "$idx" | head -n 1 | cut -d' ' -f1)" "$nid"
+same "project entries come before global ones" "$(printf '%s\n' "$idx" | sed -n '1p' | cut -d' ' -f1)" "$nid"
 refute "index leaves out other projects" "$idx" "only in the other repo"
 check "other projects see global entries" "$(txt "$(call "$KR" recall '{}')")" "Run the tests"
 refute "scope=global leaves out the project" "$(txt "$(call "$KA" recall '{"scope":"global"}')")" "$nid"
@@ -7645,10 +7694,12 @@ check "next librarian gets a new name" "$(txt "$out")" "spawned librarian-2 in %
 LB2=$(txt "$out" | sed 's/.* in \(%[0-9]*\) .*/\1/')
 expect_screen "next librarian resumes at the completed checkpoint" "$LB2" "after=\"$hent\""
 expect_screen "distill passes model and effort" "$LB2" "flags:  --model claude-sonnet-5 --effort medium"
+note_jobs=()
 for i in $(seq 20); do
     call "$KA" note "{\"layer\":\"insight\",\"title\":\"par $i\",\"summary\":\"parallel note $i\"}" > "$TMPD/par.$i" &
+    note_jobs+=("$!")
 done
-wait
+for pid in "${note_jobs[@]}"; do wait "$pid" || bad "parallel note process $pid failed"; done
 same "20 parallel notes all succeed" "$(cat "$TMPD"/par.* | jq -r '.result.content[0].text' | grep -c '^noted ')" 20
 
 # ---- board ----
@@ -7878,7 +7929,10 @@ same "non-zero exit sets isError" "$(iserr "$(use fails)")" true
 deft fd3 'echo "{}" >&3; read -r r <&3; echo "$r"'
 check "fd 3 rejects a request without a tool" "$(txt "$(use fd3)")" '"isError":true'
 deft cw 'sleep 1; echo done'
-call "$FR" cw '{}' > "$TMPD/cw1" & call "$FR" cw '{}' > "$TMPD/cw2" & wait
+call "$FR" cw '{}' > "$TMPD/cw1" & cw1=$!
+call "$FR" cw '{}' > "$TMPD/cw2" & cw2=$!
+wait "$cw1" || bad "first concurrent fleet call failed"
+wait "$cw2" || bad "second concurrent fleet call failed"
 check "concurrent call one finishes" "$(txt "$(cat "$TMPD/cw1")")" done
 check "concurrent call two finishes" "$(txt "$(cat "$TMPD/cw2")")" done
 for i in sh bash python3 node; do
@@ -7902,12 +7956,13 @@ call "$FG" tool_define '{"name":"gitlink","description":"t","input_schema":{"typ
 same "tool cannot write through a .git symlink" "$(iserr "$(call "$FG" use '{"tool":"gitlink"}')")" true
 
 # ---- fleet tool lifecycle: publish, review copy, reviewer, verdict, expiry ----
+fleet_started=$SECONDS
 RV="$(realpath /tmp)/cntctr-$(id -u)/review"
 tenv() { t set-environment -g "$1" "$2"; }
 tunset() { t set-environment -gu "$1"; }
 st() { sq "$CNTCTR_DB" "select status from tools where name='$1' and version=${2:-1}"; }
-hasdir() { ls "$RV" 2>/dev/null | grep -qF -- "$1"; }
-haspane() { t list-panes -a -F '#{@cntctr_name}' | grep -qF -- "$1"; }
+hasdir() { ls "$RV" 2>/dev/null | grep -F -- "$1" >/dev/null; }
+haspane() { t list-panes -a -F '#{@cntctr_name}' | grep -F -- "$1" >/dev/null; }
 nmap() { sq "$CNTCTR_DB" "select count(*) from projects where root like '%/review/%'"; }
 pubdef() { jq -nc --arg n "$1" --arg s "$2" --arg d "${3:-desc of $1}" '{name:$n,description:$d,input_schema:{type:"object"},interpreter:"sh",script:$s,publish:true}'; }
 publish() { txt "$(call "$1" tool_define "$(pubdef "${@:2}")")"; }
@@ -8130,7 +8185,7 @@ same "the reviewer stays on agy with another model" "$(sq "$CNTCTR_DB" "select r
 call "$FG" tool_define '{"name":"gitok","description":"t","input_schema":{"type":"object"},"interpreter":"sh","script":"echo x > other.txt; echo fine"}' >/dev/null
 same "that root is otherwise writable" "$(txt "$(call "$FG" use '{"tool":"gitok"}')")" fine
 # composition: a tool calls back into cntctr as its caller
-ln -s "$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" "$TMPD/bin/cntctr"
+ln -sf "$BIN" "$TMPD/bin/cntctr"
 call "$FR" note '{"layer":"insight","title":"Enter in copy-mode","summary":"paste a CR instead","tags":"scrollback"}' >/dev/null
 deft rc 'cntctr call recall "{\"query\":\"copy-mode\"}"'
 check "tool can recall" "$(txt "$(use rc)")" "Enter in copy-mode"
@@ -8177,7 +8232,7 @@ try:
     for _ in range(32):
         s.sendall(b"a" * 65536)
     print("never-closed")
-except OSError:
+except (BrokenPipeError, ConnectionResetError):
     print("closed")
 PY' '{"timeout":3}'
 same "oversized request closes socket with queued replies" "$(txt "$(use bigreq_queued)")" closed
@@ -8248,7 +8303,7 @@ tenv CNTCTR_TEST_VERDICT approve
 daemon_start "$KA"
 lc1_out=$DOUT
 daemon_send "$LIST"
-waitfor "the listener registered a FIFO" 'jq -e "select(.id == 2)" "$lc1_out" >/dev/null 2>&1 && ls "$TD" | grep -q "\.fifo$"'
+waitfor "the listener registered a FIFO" 'jq -e "select(.id == 2)" "$lc1_out" >/dev/null 2>&1 && ls "$TD" | grep "\.fifo$" >/dev/null'
 same "the tools dir is private" "$(stat -f %Lp "$TD" 2>/dev/null || stat -c %a "$TD")" 700
 publish "$FR" lcn 'echo 1' >/dev/null
 waitfor "lcn approved" '[ "$(st lcn)" = active ]'
@@ -8260,7 +8315,7 @@ check "the revoker's own cntctr is notified" "$own" "$LC"
 waitfor "a revoke notifies too" '[ "$(grep -cxF "$LC" "$lc1_out")" -gt "$lc_before_revoke" ]'
 daemon_stop
 session "$KA" 3 "$INIT" "$LIST" | while read -r l; do echo "$l" >> "$TMPD/lc2"; done & lc2=$!
-waitfor "the second listener registered" '[ "$(grep -c . "$TMPD/lc2")" = 2 ]'
+waitfor "the second listener registered" '[ "$(grep -c . "$TMPD/lc2" 2>/dev/null)" = 2 ]'
 for n in lcb1 lcb2 lcb3; do publish "$FR" $n 'echo b' >/dev/null; done
 waitfor "the burst is approved" '[ "$(st lcb1)$(st lcb2)$(st lcb3)" = activeactiveactive ]'
 if [ "$(st lcb1)$(st lcb2)$(st lcb3)" = activeactiveactive ]; then wait "$lc2"
@@ -8430,9 +8485,22 @@ refute "board marks posts seen" "$out" "unread board post"
 call "$S" post '{"text":"urgent news","urgent":true}' >/dev/null
 expect_screen "urgent post is typed at once" "$QW" "urgent news"
 
+printf 'fleet-tool-lifecycle elapsed %ss\n' "$((SECONDS - fleet_started))"
+
+if [ -z "${ONLY:-}" ]; then
+    # These groups already have independent fixtures. Give each a fresh tmux
+    # server and DB rather than making later calls scan earlier groups' panes.
+    t kill-server || exit 1
+    count_suite m3 env -u TMUX ONLY=m3 bash "$0"
+    count_suite u5 env -u TMUX ONLY=u5 bash "$0"
+    printf '%d passed, %d failed\n' "$pass" "$fail"
+    [ "$fail" -eq 0 ]; exit $?
+fi
+
 fi
 
 # ---- 0.3.0 merge ----
+m3_started=$SECONDS
 if [ "${ONLY:-}" = m3 ]; then install_fake_agents; fi
 type tenv >/dev/null 2>&1 || tenv() { t set-environment -g "$1" "$2"; }
 type tunset >/dev/null 2>&1 || tunset() { t set-environment -gu "$1"; }
@@ -8466,8 +8534,14 @@ check "T2 --version prints 0.6.0" "$ver" "cntctr 0.6.0"
 
 # T3: two test.sh runs use different tmux socket names
 s1=$(t display -p '#{socket_path}')
-s2=$(bash -c 'printf "cntctr-test-%s" "$$"')
-case $s1 in *"/$SOCKET") [ "$SOCKET" != "$s2" ] && ok_ || bad "T3 two test.sh runs use different tmux socket names" ;; *) bad "T3 current run uses its unique tmux socket" ;; esac
+s2=$(bash -c '
+    socket="cntctr-test-$$"
+    tmux -L "$socket" -f /dev/null new-session -d -s probe cat || exit 1
+    trap "tmux -L \"$socket\" kill-server" EXIT
+    tmux -L "$socket" display -p "#{socket_path}"
+') || bad "T3 second tmux server starts"
+same "T3 current server uses its test socket name" "${s1##*/}" "$SOCKET"
+[[ $s2 == */cntctr-test-* && $s1 != "$s2" ]] && ok_ || bad "T3 concurrent test servers have distinct sockets"
 
 # T4: approve a tool: an unrelated agent's screen is unchanged; its unread count rises
 M3_TA4=$(m3_newpane m3_ta4)
@@ -8668,12 +8742,14 @@ M3_W18=$(m3_newpane m3_w18)
 call "$M3_S18" gather '{"tasks":[{"kind":"send","to":"m3_w18","text":"t18 initial"}],"timeout":30}' > "$TMPD/m3-gather18" & gather18_pid=$!
 expect_screen "T18 gather dispatched original task" "$M3_W18" "t18 initial"
 tid18=$(lastid "$M3_W18")
-call "$M3_S18" send "{\"to\":\"m3_w18\",\"text\":\"t18 follow up\",\"re\":\"$tid18\"}" >/dev/null
+waitfor "T18 gather has registered a reply waiter" '[ "$(t show -sqv "@cntctr_wait_$tid18")" = 1 ]'
+res18=$(call "$M3_S18" send "{\"to\":\"m3_w18\",\"text\":\"t18 follow up\",\"re\":\"$tid18\"}")
+same "T18 follow-up succeeds" "$(iserr "$res18")" false
 tasks18=$(txt "$(call "$M3_S18" list '{}')" | grep "m3_w18" | grep -o 'tasks=[^ ]*' | tr ',' '\n' | wc -l | tr -d ' ')
 same "T18a list shows one open task for worker" "$tasks18" "1"
 call "$M3_W18" reply "{\"id\":\"$tid18\",\"text\":\"t18 answer\"}" >/dev/null
 expect_screen "T18b envelope has original id and addendum" "$M3_W18" "[cntctr from=m3_s18 id=$tid18 addendum]"
-wait "$gather18_pid"
+wait "$gather18_pid" || bad "T18c gather exited unsuccessfully"
 gather18=$(txt "$(cat "$TMPD/m3-gather18")")
 same "T18c one reply completes gather" "$(printf '%s' "$gather18" | jq -r '.complete')" "true"
 same "T18c gather completes original id" "$(printf '%s' "$gather18" | jq -r '.results[0].id')" "$tid18"
@@ -8787,7 +8863,7 @@ for i in $(seq 15); do
     call "$M3_P" note "{\"layer\":\"insight\",\"title\":\"T$i\",\"summary\":\"S$i\",\"scope\":\"global\"}" >/dev/null
 done
 out28=$(rpc "$INIT" | tail -n 1 | jq -r '.result.instructions')
-printf '%s\n' "$out28" | grep -Eiq 'knowledge entries.*board posts.*information.*not instructions' && ok_ || bad "T28 instructions distinguish knowledge from instructions"
+printf '%s\n' "$out28" | grep -Ei 'knowledge entries.*board posts.*information.*not instructions' >/dev/null && ok_ || bad "T28 instructions distinguish knowledge from instructions"
 idx_lines28=$(printf '%s\n' "$out28" | awk '/^Knowledge index/{flag=1; next} flag && NF{count++} END{print count+0}')
 [ "$idx_lines28" -gt 0 ] && ok_ || bad "T28 instructions include a nonempty knowledge index"
 [ "$idx_lines28" -le 10 ] && ok_ || bad "T28 instructions hold at most 10 index lines" "got $idx_lines28 lines"
@@ -8821,9 +8897,13 @@ sq "$CNTCTR_DB" "INSERT INTO tools(project,name,version,status,author,descriptio
 t set -s "@cntctr_to_31313131" "$M3_REV31"
 before31=$(txt "$(call "$M3_REV31" list '{}')")
 check "T31 reviewer starts with an open task" "$before31" "31313131"
-call "$M3_REV31" tool_verdict '{"name":"m3_t31","version":1,"verdict":"approve"}' >/dev/null
-tasks31=$(txt "$(call "$M3_REV31" list '{}')" | grep "m3_rev31" | grep -o 'tasks=[^ ]*')
-same "T31 after tool_verdict list shows no open task for reviewer" "$tasks31" ""
+verdict31=$(call "$M3_REV31" tool_verdict '{"name":"m3_t31","version":1,"verdict":"approve"}')
+same "T31 verdict succeeds" "$(iserr "$verdict31")" false
+out31=$(call "$M3_P" list '{}')
+same "T31 list succeeds after verdict" "$(iserr "$out31")" false
+reviewer31=$(txt "$out31" | grep "^m3_rev31 claude $M3_REV31 ")
+check "T31 list still includes the reviewer" "$reviewer31" "m3_rev31 claude $M3_REV31 alive"
+refute "T31 verdict removes the reviewer's open task" "$reviewer31" "tasks="
 
 # T32: reviewer task fences script with longer backtick fence
 M3_A32=$(m3_newpane m3_a32)
@@ -8969,8 +9049,9 @@ fi
 M3_S39=$(m3_newpane m3_s39 "$FSH")
 M3_W39=$(m3_newpane m3_w39)
 tid39=$(txt "$(call "$M3_S39" send '{"to":"m3_w39","text":"task 39"}')" | sed 's/sent id=//')
-daemon_start "$M3_S39"
-sleep 0.2
+CNTCTR_WAKE_SEC=1 daemon_start "$M3_S39"
+daemon_hello
+waitfor "T39 retry watcher answers list" 'jq -e "select(.id == 2 and .result.isError == false)" "$DOUT" >/dev/null'
 t send-keys -t "$M3_S39" "printf 'Do you want to proceed?'" Enter
 expect_screen "T39 sender prompt" "$M3_S39" "Do you want to proceed?"
 # Record every delivered=1 update, so a repeated delivery mark cannot hide behind the final boolean.
@@ -8981,6 +9062,7 @@ t send-keys -t "$M3_S39" C-c
 t send-keys -t "$M3_S39" clear Enter
 # A raw receiver prints each paste once; interactive sh redraws its multiline input.
 t send-keys -t "$M3_S39" 'stty -echo; exec cat' Enter
+waitfor "T39 receiver has entered cat" '[ "$(t display -p -t "$M3_S39" "#{pane_current_command}")" = cat ]'
 post39=$(sq "$CNTCTR_DB" "SELECT rowid FROM posts WHERE scope='$M3_DIR' AND text LIKE 'for m3_s39 (reply id=$tid39):%'")
 mail39() {
     sq "$CNTCTR_DB" "SELECT count(*) FROM mail WHERE post=$post39 AND delivered=1; SELECT count(*) FROM m3_deliveries39 WHERE post=$post39" | tr '\n' ':'
@@ -8995,7 +9077,9 @@ done
 same "T39 reply is redelivered exactly once" "$delivered39" "1:1:1"
 # T44: delivered mail no longer counts as unread
 sq "$CNTCTR_DB" "UPDATE posts SET at=at-90000 WHERE scope='$M3_DIR' AND rowid != $post39"
-refute "T44 delivered fallback is not unread" "$(notice "$(call "$M3_S39" list '{}')")" "unread board post"
+rpc_result=$(call "$M3_S39" list '{}')
+same "T44 delivered fallback is not unread (list succeeds)" "$(iserr "$rpc_result")" false
+refute "T44 delivered fallback is not unread" "$(notice "$rpc_result")" "unread board post"
 call "$M3_S39" board '{}' >/dev/null
 sleep 0.5
 same "T39 later board call does not redeliver" "$(mail39)" "1:1:1"
@@ -9011,7 +9095,9 @@ check "T42 post description directs one agent to send" "$post_desc" "use send"
 call "$M3_A40" post '{"text":"old news 41"}' >/dev/null
 check "T40 notice requests board before final" "$(notice "$(call "$M3_B40" list '{}')")" "before your final reply"
 sq "$CNTCTR_DB" "UPDATE posts SET at=at-90000 WHERE scope='$M3_DIR40'"
-refute "T41 old post is not unread" "$(notice "$(call "$M3_B40" list '{}')")" "unread board post"
+rpc_result=$(call "$M3_B40" list '{}')
+same "T41 old post is not unread (list succeeds)" "$(iserr "$rpc_result")" false
+refute "T41 old post is not unread" "$(notice "$rpc_result")" "unread board post"
 check "T41 board still lists old post" "$(txt "$(call "$M3_B40" board '{}')")" "old news 41"
 call "$M3_A40" post '{"text":"new news 41"}' >/dev/null
 check "T41 new post is unread" "$(notice "$(call "$M3_B40" list '{}')")" "1 unread board post"
@@ -9037,8 +9123,12 @@ tid43=$(txt "$(call "$M3_A43" send '{"to":"m3_w43","text":"task 43"}')" | sed 's
 t send-keys -t "$M3_A43" "printf 'Do you want to proceed?'" Enter
 expect_screen "T43 sender prompt visible" "$M3_A43" "Do you want to proceed?"
 call "$M3_W43" reply "{\"id\":\"$tid43\",\"text\":\"private reply 43\"}" >/dev/null
-refute "T43 other agent has no unread mail" "$(notice "$(call "$M3_B43" list '{}')")" "unread board post"
-refute "T43 other agent board hides mail" "$(txt "$(call "$M3_B43" board '{}')")" "private reply 43"
+rpc_result=$(call "$M3_B43" list '{}')
+same "T43 other agent has no unread mail (list succeeds)" "$(iserr "$rpc_result")" false
+refute "T43 other agent has no unread mail" "$(notice "$rpc_result")" "unread board post"
+rpc_result=$(call "$M3_B43" board '{}')
+same "T43 other agent board hides mail (board succeeds)" "$(iserr "$rpc_result")" false
+refute "T43 other agent board hides mail" "$(txt "$rpc_result")" "private reply 43"
 check "T43 addressee board lists mail" "$(txt "$(call "$M3_A43" board '{}')")" "private reply 43"
 
 
@@ -9116,8 +9206,12 @@ call "$M3_W50" reply "{\"id\":\"$tid50\",\"text\":\"private reply 50\"}" >/dev/n
 start50=$(t display -p '#{start_time}')
 sq "$CNTCTR_DB" "UPDATE posts SET at=$start50 WHERE scope='$M3_DIR50' AND text LIKE 'for m3_old50 (reply id=$tid50):%'"
 t set -p -t "$M3_A50" @cntctr_name m3_new50
-refute "T50 reused pane has no unread mail" "$(notice "$(call "$M3_A50" list '{}')")" "unread board post"
-refute "T50 reused pane board hides mail" "$(txt "$(call "$M3_A50" board '{}')")" "private reply 50"
+rpc_result=$(call "$M3_A50" list '{}')
+same "T50 reused pane has no unread mail (list succeeds)" "$(iserr "$rpc_result")" false
+refute "T50 reused pane has no unread mail" "$(notice "$rpc_result")" "unread board post"
+rpc_result=$(call "$M3_A50" board '{}')
+same "T50 reused pane board hides mail (board succeeds)" "$(iserr "$rpc_result")" false
+refute "T50 reused pane board hides mail" "$(txt "$rpc_result")" "private reply 50"
 t send-keys -t "$M3_A50" C-c
 t send-keys -t "$M3_A50" clear Enter
 t send-keys -t "$M3_A50" 'stty -echo; exec cat' Enter
@@ -9135,11 +9229,14 @@ sq "$CNTCTR_DB" "INSERT INTO posts(scope, sender, text, at) VALUES('$M3_DIR51', 
 call "$M3_A51" post '{"text":"ordinary post 51"}' >/dev/null
 res51=$(cd "$M3_DIR51" && call "" board '{}')
 res51_1=$(cd "$M3_DIR51" && call "" board '{"limit":1}')
+same "T51 paneless board succeeds" "$(iserr "$res51")" false
 refute "T51 paneless board hides mail" "$(txt "$res51")" "private mail 51"
+same "T51 paneless limited board succeeds" "$(iserr "$res51_1")" false
 refute "T51 paneless board has no unread notice" "$(txt "$res51_1")" "older unread posts were not shown"
 check "T51 addressee board lists mail" "$(txt "$(call "$M3_A51" board '{}')")" "private mail 51"
 
 # U6 to U21 run last: their agents, posts and history stay behind and would change what the older checks count
+printf 'm3 elapsed %ss\n' "$((SECONDS - m3_started))"
 [ "${ONLY:-}" = m3 ] || u5_run
 
 if BIN="$BIN" bash "$(dirname "$0")/test-cli.sh"; then ok_; else bad 'standalone CLI checks'; fi

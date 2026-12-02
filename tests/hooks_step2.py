@@ -1,4 +1,4 @@
-import shutil, json, os, pathlib, select, sqlite3, subprocess, sys, time
+import shutil, json, os, pathlib, re, select, sqlite3, subprocess, sys, time
 
 binary, root = sys.argv[1:]
 root = pathlib.Path(root)
@@ -87,17 +87,20 @@ try:
     hcols={r[1] for r in db.execute('pragma table_info(hook_sessions)')}
     check('U3 session schema includes wake reservation',{'socket','pane','harness','session_id','harness_pid','last_event','at','prompt_seen','stop_seen','wake_reserved','wake_at'}<=hcols)
 except sqlite3.Error: check('U3 session schema includes wake reservation',False)
-db.execute("update mail set state='staged', staged_turn='turn-1', presentations=2 where post=1");db.commit();db.close()
-check('U3 reopening migrated store remains neutral',response('claude','SessionStart',fixture))
-db=sqlite3.connect(legacy); row=db.execute('select delivered,state,staged_turn,presentations from mail where post=1').fetchone(); db.close()
-check('U3 migration preserves existing mail state on reopen',row==(0,'staged','turn-1',2))
+# Reopen with a live lease. An expired or missing lease is recovered on the event.
+lease = int(time.time()) + 60
+db.execute("UPDATE mail SET state='staged', staged_turn='turn-1', presentations=2, "
+           "shown=2, lease_until=? WHERE post=1", (lease,))
+db.commit()
+db.close()
+check('U3 reopen event neutral', response('claude','SessionStart',fixture))
+with sqlite3.connect(legacy) as db:
+    row = db.execute('SELECT delivered,state,staged_turn,presentations,shown,lease_until '
+                     'FROM mail WHERE post=1').fetchone()
+check('U3 migration preserves existing mail state on reopen', row == (0, 'staged', 'turn-1', 2, 2, lease))
 
-check('U4 codex hook neutral',response('codex','Stop',pathlib.Path('fixtures/hooks/claude-Stop.json').read_bytes()))
-db=sqlite3.connect(legacy)
-try: n=db.execute("select count(*) from hook_sessions where harness='codex'").fetchone()[0]
-except sqlite3.Error:n=-1
-db.execute("delete from hook_sessions where harness='codex'");db.commit()
-db.close();check('U4 codex records session',n==1)
+check('U4 codex event outside the harness is neutral',
+      response('codex','Stop',pathlib.Path('fixtures/hooks/claude-Stop.json').read_bytes()))
 
 # A live executable named claude remains the parent of every hook command.
 source=root/'claude.c';source.write_text(r"""
@@ -151,14 +154,24 @@ parent=subprocess.Popen([codex_launcher,binary,'codex'],stdin=subprocess.PIPE,st
 check('U4 codex prompt accepted',emit('UserPromptSubmit','claude-UserPromptSubmit-mail.json'))
 check('U4 codex stop accepted',emit('Stop','claude-Stop.json'))
 check('U4 codex prompt and stop establish hooks',status()=='yes')
+with sqlite3.connect(env['CNTCTR_DB']) as db:
+    row = db.execute('SELECT harness,harness_pid FROM hook_sessions WHERE pane=?',
+                     (target,)).fetchone()
+check('U4 codex records session', row == ('codex', parent.pid))
 tmux('set','-p','-t',target,'@cntctr_harness','codex')
 sender4=pane('codex_sender')
 sent=call(sender4,'send',{'to':'hook_claude','text':'codex-hook-envelope','cross':True})
-time.sleep(.3)
-screen=tmux('capture-pane','-p','-t',target)
-check('U4 idle codex gets one-line wake', '[cntctr mail id=' in screen and 'body attached; if you see none, call board' in screen and 'codex-hook-envelope' not in screen and not sent['result'].get('isError'))
-import re
-wake=re.search(r'\[cntctr mail id=[^\n]+body attached; if you see none, call board',screen)
+# Attach the exact pointer observed in the terminal.
+pointer_pattern = re.compile(r'\[cntctr mail id=(\d+)\] body attached; if missing, call board id=\1')
+for _ in range(100):
+    screen = tmux('capture-pane','-p','-t',target)
+    wake = pointer_pattern.search(screen)
+    if wake:
+        break
+    time.sleep(.05)
+check('U4 idle codex gets one-line wake',
+      wake is not None and 'codex-hook-envelope' not in screen
+      and sent['result'].get('isError') is False)
 promptfile=root/'codex-wake.json'
 promptfile.write_text(json.dumps({'session_id':'SESSION-1','prompt':wake.group(0) if wake else ''}))
 parent.stdin.write('UserPromptSubmit '+str(promptfile)+'\n');parent.stdin.flush()
@@ -221,21 +234,45 @@ tmux('kill-pane','-t',target)
 check('U5 dead pane has no hooks',status()=='no')
 parent.stdin.close();parent.wait(timeout=3)
 
-# Delivery stays off: hooked and codex panes still receive full envelopes.
+# The migration fixture has an orphaned mail row. Use a fresh store for sends.
+env['CNTCTR_DB'] = str(root/'full-envelope.db')
 raw=root/'raw.py';raw.write_text("import os,sys,tty\ntty.setraw(0)\nos.write(1,b'\\x1b[?2004h')\nopen(sys.argv[1],'wb').close()\nwhile True:\n d=os.read(0,4096)\n if not d: break\n with open(sys.argv[1],'ab') as f: f.write(d)\n")
 sender=pane('hook_sender')
-for name in ('hook_codex','hook_partial'):
-    log=root/(name+'.log'); target2=pane(name, 'python3 '+str(raw)+' '+str(log))
-    tmux('set','-p','-t',target2,'@cntctr_harness','codex' if name=='hook_codex' else 'claude')
+for name, harness in (('hook_codex', 'codex'), ('hook_partial', 'claude')):
+    log = root/(name+'.log')
+    target2 = pane(name, 'python3 '+str(raw)+' '+str(log))
+    tmux('set','-p','-t',target2,'@cntctr_harness',harness)
     for _ in range(100):
-        if log.exists() and tmux('display','-p','-t',target2,'#{bracket_paste_flag}')=='1':break
+        if log.exists() and tmux('display','-p','-t',target2,'#{bracket_paste_flag}') == '1':
+            break
         time.sleep(.05)
-    e=env.copy(); e['CNTCTR_PANE']=target2
-    if name=='hook_partial': response('claude','SessionStart',fixture,{'CNTCTR_PANE':target2})
-    result=call(sender,'send',{'to':name,'text':'complete envelope '+name,'cross':True})
-    time.sleep(.2)
-    data=log.read_bytes() if log.exists() else b''
-    check(('U4' if name=='hook_codex' else 'U5')+' full envelope delivered',b'[cntctr from=' in data and ('complete envelope '+name).encode() in data and b'[cntctr end id=' in data and not result['result'].get('isError'))
+    else:
+        check(name+' raw receiver ready', False)
+    if name == 'hook_partial':
+        env['CNTCTR_PANE'] = target2
+        parent = subprocess.Popen([launcher,binary,'claude'], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, env=env)
+        check('U5 partial session accepts SessionStart', emit('SessionStart','claude-SessionStart.json'))
+        with sqlite3.connect(env['CNTCTR_DB']) as db:
+            row = db.execute('SELECT harness_pid,prompt_seen,stop_seen FROM hook_sessions WHERE pane=?',
+                             (target2,)).fetchone()
+        check('U5 partial session has no prompt or Stop evidence', row == (parent.pid, 0, 0))
+    text = 'complete envelope '+name
+    result = call(sender,'send',{'to':name,'text':text,'cross':True})
+    task = result['result']['content'][0]['text'].removeprefix('sent id=')
+    end = f'[cntctr end id={task}]'.encode()
+    for _ in range(100):
+        data = log.read_bytes() if log.exists() else b''
+        if end in data:
+            break
+        time.sleep(.05)
+    check(('U4' if name == 'hook_codex' else 'U5')+' full envelope delivered',
+          result['result'].get('isError') is False and re.fullmatch(r'[0-9a-f]{8}', task)
+          and f'[cntctr from=hook_sender id={task}]'.encode() in data
+          and text.encode() in data and end in data)
+    if name == 'hook_partial':
+        parent.stdin.close()
+        parent.wait(timeout=3)
 
 jsonc='build/json-c/libjson-c.a'
 cc=subprocess.run(['make','--no-print-directory',jsonc],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
