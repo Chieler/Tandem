@@ -148,6 +148,7 @@ static const struct { const char *table, *name, *def; } MIGRATIONS[] = {
     {"hook_sessions", "event_seq", "INTEGER NOT NULL DEFAULT 0"},
     {"mail", "wake_attempts", "INTEGER NOT NULL DEFAULT 0"},
     {"mail", "lease_until", "INTEGER NOT NULL DEFAULT 0"},
+    {"mail", "notice_queued", "INTEGER NOT NULL DEFAULT 0"},
 };
 
 /* PRAGMA user_version of a database that has this file's SCHEMA and every column of MIGRATIONS: 1 for the 13 columns above, one
@@ -495,17 +496,26 @@ int kb_mail_reconcile(sqlite3 *db, time_t now, int wake_sec) {
     int own = sqlite3_get_autocommit(db);
     int rc = own ? sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) : SQLITE_OK;
     if (rc != SQLITE_OK) return rc;
+    /* An incomplete hook claim leaves a durable pointer. Release it together with
+     * the sender notice so an insert failure leaves the expired claim retryable. */
+#define PREVIEW_NEEDS_NOTICE "staged_turn IS NOT NULL AND staged_full=0 AND notice_queued=0" \
+                             " AND from_pane<>'' AND socket<>''"
     sqlite3_stmt *st = prep(db, "UPDATE mail SET state='pending',lease_until=0"
-                                  " WHERE delivered=0 AND state='staged' AND shown<3 AND lease_until<?1");
+        " WHERE delivered=0 AND state='staged' AND shown<3 AND lease_until<?1"
+        " AND NOT (" PREVIEW_NEEDS_NOTICE ")");
     sqlite3_bind_int64(st, 1, now);
     rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc == SQLITE_DONE) rc = SQLITE_OK;
 
-    sqlite3_stmt *due = prep(db, "SELECT post,name,from_pane,from_scope,socket,posts.sender,posts.scope"
-        " FROM mail LEFT JOIN posts ON posts.rowid=mail.post WHERE post>?2 AND delivered=0 AND shown>=3"
+    sqlite3_stmt *due = prep(db, "SELECT post,name,from_pane,from_scope,socket,posts.sender,posts.scope,"
+        " (" PREVIEW_NEEDS_NOTICE "),notice_queued"
+        " FROM mail LEFT JOIN posts ON posts.rowid=mail.post WHERE post>?2 AND delivered=0"
+        " AND (shown>=3 OR (" PREVIEW_NEEDS_NOTICE "))"
         " AND (state='pending' OR (state='staged' AND lease_until<?1)) ORDER BY post LIMIT 1");
-    sqlite3_stmt *stall = prep(db, "UPDATE mail SET state='stalled',lease_until=0 WHERE post=?1");
+#undef PREVIEW_NEEDS_NOTICE
+    sqlite3_stmt *release = prep(db, "UPDATE mail SET state=?2,lease_until=0,"
+        " notice_queued=max(notice_queued,?3) WHERE post=?1");
     long long post = 0;
     sqlite3_bind_int64(due, 1, now);
     while (rc == SQLITE_OK) {
@@ -516,25 +526,31 @@ int kb_mail_reconcile(sqlite3 *db, time_t now, int wake_sec) {
             break;
         }
         post = sqlite3_column_int64(due, 0);
-        int save = sqlite3_exec(db, "SAVEPOINT stall_mail", NULL, NULL, NULL);
+        int preview = sqlite3_column_int(due, 7);
+        int queue = sqlite3_column_type(due, 5) != SQLITE_NULL && !sqlite3_column_int(due, 8);
+        int save = sqlite3_exec(db, "SAVEPOINT release_mail", NULL, NULL, NULL);
         if (save != SQLITE_OK) { rc = save; break; }
-        sqlite3_bind_int64(stall, 1, post);
-        int ok = sqlite3_step(stall) == SQLITE_DONE && sqlite3_changes(db) == 1;
-        sqlite3_reset(stall);
-        if (ok && sqlite3_column_type(due, 5) != SQLITE_NULL) {
+        sqlite3_bind_int64(release, 1, post);
+        sqlite3_bind_text(release, 2, preview ? "pending" : "stalled", -1, SQLITE_STATIC);
+        sqlite3_bind_int(release, 3, queue);
+        int ok = sqlite3_step(release) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_reset(release);
+        if (ok && queue) {
             const char *to = col(due, 5), *pane = col(due, 2), *scope = col(due, 3);
-            char *body = sqlite3_mprintf("for %s: undelivered after 3 attempts: %lld to %s; recipient can call board id=%lld",
-                                        to, post, col(due, 1), post);
+            const char *format = preview
+                ? "for %s: full body of your mail id=%lld to %s unconfirmed after a preview; recipient can call board id=%lld"
+                : "for %s: undelivered after 3 attempts: %lld to %s; recipient can call board id=%lld";
+            char *body = sqlite3_mprintf(format, to, post, col(due, 1), post);
             ok = body && kb_mail_insert(db, *scope ? scope : col(due, 6), pane, to, "cntctr", "",
                                         body, 0, "", "", col(due, 4)) > 0;
             sqlite3_free(body);
         }
         sqlite3_reset(due);
-        if (!ok) rc = sqlite3_exec(db, "ROLLBACK TO stall_mail", NULL, NULL, NULL);
-        if (rc == SQLITE_OK) rc = sqlite3_exec(db, "RELEASE stall_mail", NULL, NULL, NULL);
+        if (!ok) rc = sqlite3_exec(db, "ROLLBACK TO release_mail", NULL, NULL, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_exec(db, "RELEASE release_mail", NULL, NULL, NULL);
         if (!ok && wake_sec == 0 && rc == SQLITE_OK) rc = SQLITE_ERROR;  /* Migration stays atomic. */
     }
-    sqlite3_finalize(stall);
+    sqlite3_finalize(release);
     sqlite3_finalize(due);
     if (rc == SQLITE_OK && wake_sec > 0) {
         st = prep(db, "UPDATE hook_sessions SET wake_reserved=0,wake_at=NULL,broken=1"

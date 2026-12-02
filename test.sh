@@ -2597,7 +2597,7 @@ f6_9() {
     sockpath=$(t display -p '#{socket_path}')
     rm -f "$d" "$d-wal" "$d-shm"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F9 a new database carries a schema version" "$(sqx "$d" 'PRAGMA user_version')" 9
+    same "F9 a new database carries a schema version" "$(sqx "$d" 'PRAGMA user_version')" 10
     same "F9 and the machine row" "$(sqx "$d" "SELECT count(*) FROM meta WHERE k='machine'")" 1
     sqx "$d" "DELETE FROM meta WHERE k='machine'"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
@@ -2605,10 +2605,10 @@ f6_9() {
     sqx "$d" "ALTER TABLE mail DROP COLUMN socket; ALTER TABLE task_gate DROP COLUMN answered; PRAGMA user_version=0"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
     same "F9 an older database gets its columns back" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" "SELECT count(*) FROM pragma_table_info('task_gate') WHERE name='answered'")" 11
-    same "F9 and the current version" "$(sqx "$d" 'PRAGMA user_version')" 9
+    same "F9 and the current version" "$(sqx "$d" 'PRAGMA user_version')" 10
     sqx "$d" "ALTER TABLE mail DROP COLUMN wake_attempts; PRAGMA user_version=6"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F9 version six migrates the durable wake counter" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='wake_attempts'")$(sqx "$d" 'PRAGMA user_version')" 19
+    same "F9 version six migrates the durable wake counter" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='wake_attempts'")$(sqx "$d" 'PRAGMA user_version')" 110
     sqx "$d" "ALTER TABLE mail DROP COLUMN lease_until;
       INSERT INTO posts(rowid,scope,sender,text,at) VALUES(41,'scope','sender','first',1),(42,'scope','sender','last',2);
       INSERT INTO mail(post,name,pane,socket,state,shown,wake_attempts,staged_turn)
@@ -2621,6 +2621,17 @@ f6_9() {
     same "F9 leases preserve legacy ids, bindings and charges" "$(sqx "$d" "SELECT group_concat(post||':'||pane||':'||socket||':'||state||':'||shown||':'||wake_attempts||':'||lease_until) FROM mail WHERE post IN(41,42)")" '41:%1:oldsocket:pending:2:1:0,42:%1:oldsocket:stalled:3:2:0'
     same "F9 migration creates one durable sender notice" "$(sqx "$d" "SELECT count(*) FROM posts JOIN mail ON post=posts.rowid WHERE name='sender' AND text LIKE '%board id=42'")" 1
     same "F9 migration seeds the active hook generation" "$(sqx "$d" "SELECT length(generation) FROM hook_sessions WHERE session_id='legacy'")" 32
+    if [ "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='notice_queued'")" = 1 ]; then
+        sqx "$d" "ALTER TABLE mail DROP COLUMN notice_queued"
+    fi
+    sqx "$d" "INSERT INTO posts(rowid,scope,sender,text,at) VALUES(51,'scope','sender','expired preview',1);
+      INSERT INTO mail(post,name,pane,socket,from_pane,from_scope,shown,staged_turn)
+        VALUES(51,'worker','%1','oldsocket','%2','scope',1,'old:2');
+      PRAGMA user_version=9;"
+    CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
+    same "version nine migration queues one notice for an already expired preview" \
+        "$(sqx "$d" "SELECT count(*) FROM posts JOIN mail ON post=posts.rowid WHERE name='sender' AND text LIKE '%board id=51'")" 1
+    same "version nine migration keeps the preview pending" "$(sqx "$d" "SELECT state FROM mail WHERE post=51")" pending
 }
 
 # ---- fix round 7 (F7_1 to F7_6) ----
@@ -2682,7 +2693,7 @@ f7_2() {
     same "F7.2 and is not migrated by this build" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")" 0
     sqx "$d" "PRAGMA user_version=0"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F7.2 an older database is migrated and stamped" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" 'PRAGMA user_version')" 19
+    same "F7.2 an older database is migrated and stamped" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" 'PRAGMA user_version')" 110
 }
 
 # f7_3: an abandoned user's claim is protected until its lease expires.
@@ -3041,6 +3052,74 @@ lease_preview_not_repeated() {
   daemon_stop
 }
 
+preview_notices() {
+    sqx "$CNTCTR_DB" "SELECT count(*) FROM posts WHERE sender='cntctr' AND text LIKE '%recipient can call board id=$1'"
+}
+lease_preview_notice() {
+    local S P payload args out id read_id i
+    S=$(newpane lease_preview_sender)
+    P=$(hk_agent claude lease_preview_recipient)
+    payload=$(head -c 18000 /dev/zero | tr '\0' x)
+    args=$(jq -nc --arg text "$payload" '{to:"lease_preview_recipient",text:$text}')
+    c_prompt "$P" 'busy before sends' >/dev/null
+    out=$(txt "$(call "$S" send "$args")")
+    out=${out% on board}
+    id=$(mailid "${out#sent id=}")
+    [ -n "$id" ] || { bad "preview notice fixture send failed" " got: $out"; return; }
+
+    out=$(c_prompt "$P" "$(pointer "$id")")
+    check "sender notice fixture receives a preview" "$(ctx_c "$out")" "call board id=$id"
+    c_stop "$P" >/dev/null
+    same "an unexpired preview has no notice" "$(preview_notices "$id")" 0
+    expire_mail "$id"
+    sqx "$CNTCTR_DB" "CREATE TRIGGER fail_preview_notice BEFORE INSERT ON posts
+      WHEN NEW.sender='cntctr' AND NEW.text LIKE '%recipient can call board id=$id'
+      BEGIN SELECT RAISE(ABORT,'failed preview notice'); END"
+    c_prompt "$P" 'try expiry with a failed notice insert' >/dev/null
+    same "a failed notice insert leaves the expired preview retryable" "$(mstate "$id")" staged/0/0
+    sqx "$CNTCTR_DB" "DROP TRIGGER fail_preview_notice"
+    out=$(c_prompt "$P" 'ordinary prompt after preview expiry')
+    refute "expiry does not attach the preview again" "$(ctx_c "$out")" "call board id=$id"
+    same "expired preview stays pending and unread" "$(mstate "$id")" pending/0/0
+    same "expiry creates one sender notice naming the board id" "$(preview_notices "$id")" 1
+    same "preview notice keeps the original sender's pane, scope and socket" \
+        "$(sqx "$CNTCTR_DB" "SELECT count(*) FROM mail n JOIN posts p ON p.rowid=n.post JOIN mail m ON m.post=$id
+            WHERE p.sender='cntctr' AND p.text LIKE '%recipient can call board id=$id'
+              AND n.name='lease_preview_sender' AND n.pane='$S' AND p.scope=m.from_scope AND n.socket=m.socket
+              AND n.from_pane='' AND n.from_scope=''")" 1
+    c_stop "$P" >/dev/null
+    c_prompt "$P" 'reconcile the expired preview again' >/dev/null
+    same "reconciliation keeps exactly one preview notice" "$(preview_notices "$id")" 1
+    daemon_start "$P"
+    daemon_hello
+    daemon_stop
+    same "watcher restart keeps exactly one preview notice" "$(preview_notices "$id")" 1
+
+    for i in 2 3; do
+        out=$(c_prompt "$P" "$(pointer "$id")")
+        check "explicit retry $i can still attach the preview" "$(ctx_c "$out")" "call board id=$id"
+        c_stop "$P" >/dev/null
+        expire_mail "$id"
+    done
+    c_prompt "$P" 'reconcile the capped preview' >/dev/null
+    same "explicit preview retries reach the cap" \
+        "$(sqx "$CNTCTR_DB" "SELECT state||'/'||shown||'/'||delivered FROM mail WHERE post=$id")" stalled/3/0
+    same "the cap keeps exactly one preview notice" "$(preview_notices "$id")" 1
+    same "the cap sends no second notice for the same preview" "$(notices "$id")" 0
+
+    out=$(txt "$(call "$S" send "$args")")
+    out=${out% on board}
+    read_id=$(mailid "${out#sent id=}")
+    [ -n "$read_id" ] || { bad "read-before-expiry fixture send failed" " got: $out"; return; }
+    out=$(c_prompt "$P" "$(pointer "$read_id")")
+    check "read-before-expiry fixture receives a preview" "$(ctx_c "$out")" "call board id=$read_id"
+    out=$(txt "$(call "$P" board "{\"id\":$read_id}")")
+    check "board returns the full body before expiry" "$out" "$payload"
+    expire_mail "$read_id"
+    c_stop "$P" >/dev/null
+    same "reading the preview in full before expiry leaves it delivered" "$(mstate "$read_id")" delivered/0/1
+    same "reading the preview before expiry sends no notice" "$(preview_notices "$read_id")" 0
+}
 lease_late_terminal() {
     local S P bar job id out reconciling=${1:-0}
     S=$(newpane lease_terminal_sender); P=$(newpane "lease_late_$reconciling")
@@ -3221,6 +3300,7 @@ f8_6() {
     lease_start_second
     lease_failed_spill
     lease_preview_not_repeated
+    lease_preview_notice
     lease_late_terminal
     lease_late_terminal 1
     lease_failed_stop
@@ -3691,10 +3771,10 @@ code_kb_run() {
     db="$d/code.db"
     mig="$d/mig.db"
 
-    # 1. Existing v0.1.0 DB migration creates all 4 code_* tables and stamps user_version = 9
+    # 1. Existing v0.1.0 DB migration creates all 4 code_* tables and stamps the current version
     sqlite3 "$mig" < tests/schema_v0.1.0.sql
     CNTCTR_DB="$mig" "$BIN" _test-code-kb server-list "" >/dev/null 2>&1
-    same "code-kb migration stamps user_version 9" "$(sq "$mig" 'PRAGMA user_version')" 9
+    same "code-kb migration stamps user_version 10" "$(sq "$mig" 'PRAGMA user_version')" 10
     same "code-kb migration creates all 4 code_* tables" \
         "$(sq "$mig" "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'code_%' ORDER BY name)")" \
         "code_catalogs,code_grants,code_runs,code_servers"
