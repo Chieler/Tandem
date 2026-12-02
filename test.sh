@@ -96,7 +96,8 @@ session() {
     TMUX_PANE=$pane "$BIN" < "$fifo" | {
         exec 3> "$fifo"
         printf '%s\n' "$@" >&3
-        while [ "$n" -gt 0 ] && IFS= read -r l; do
+        # bounded: a line that never comes (a missing notification) fails the check instead of hanging the suite
+        while [ "$n" -gt 0 ] && IFS= read -t 120 -r l; do
             case ${SKIP:+$l} in '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}') ;; *) printf '%s\n' "$l"; n=$((n - 1)) ;; esac
         done
         exec 3>&-
@@ -6615,7 +6616,7 @@ code_e2e_run() {
         (cd "$dir" && CNTCTR_DB="$db" CNTCTR_CLAUDE_SESSIONS_DIR="$d/nosess" env -u TMUX_PANE -u CNTCTR_PANE "$BIN" < "$fifo") | {
             exec 3> "$fifo"
             printf '%s\n' "$INIT" "$callj" >&3
-            while [ "$n" -gt 0 ] && IFS= read -r l; do last=$l; n=$((n - 1)); done
+            while [ "$n" -gt 0 ] && IFS= read -t 120 -r l; do last=$l; n=$((n - 1)); done
             exec 3>&-
             printf '%s\n' "$last"
         }
@@ -8308,7 +8309,11 @@ same "the tools dir is private" "$(stat -f %Lp "$TD" 2>/dev/null || stat -c %a "
 publish "$FR" lcn 'echo 1' >/dev/null
 waitfor "lcn approved" '[ "$(st lcn)" = active ]'
 waitfor "an approval notifies another cntctr" 'grep -qxF "$LC" "$lc1_out"'
-lc_before_revoke=$(grep -cxF "$LC" "$lc1_out")
+# the verdict notifies after untrack_pane: wait for the review pane to close and
+# the count to settle, so a late approval line can't pass for the revoke's
+waitfor "lcn's review pane closed" '! haspane -lcn-v1'
+lc_before_revoke=-1
+until n=$(grep -cxF "$LC" "$lc1_out"); [ "$n" = "$lc_before_revoke" ]; do lc_before_revoke=$n; sleep 1; done
 [ "$lc_before_revoke" -ge 1 ] && ok_ || bad "visibility changes send list_changed"
 own=$(session "$KR" 3 "$INIT" "$(revcall lcn)")
 check "the revoker's own cntctr is notified" "$own" "$LC"
