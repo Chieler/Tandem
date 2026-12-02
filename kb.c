@@ -149,6 +149,8 @@ static const struct { const char *table, *name, *def; } MIGRATIONS[] = {
     {"mail", "wake_attempts", "INTEGER NOT NULL DEFAULT 0"},
     {"mail", "lease_until", "INTEGER NOT NULL DEFAULT 0"},
     {"mail", "notice_queued", "INTEGER NOT NULL DEFAULT 0"},
+    {"hook_sessions", "agy_idle_tasks", "TEXT NOT NULL DEFAULT ''"},
+    {"hook_sessions", "agy_idle_pane_pid", "INTEGER NOT NULL DEFAULT 0"},
 };
 
 /* PRAGMA user_version of a database that has this file's SCHEMA and every column of MIGRATIONS: 1 for the 13 columns above, one

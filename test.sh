@@ -2178,6 +2178,63 @@ u5p5_run() {
     emptyans "$ans" && ok_ || bad "T6 Stop after late reminder passes" "  got: $ans"
     same "T6 parent told once worker stops after late reminder" "$(stopped "$T")" 1
 
+    # Reproduce a held Stop with no later event. Backdate it to avoid waiting two minutes.
+    local idle_log="$TMPD/t6-idle-tmux.log" watch_fifo wakes
+    AW=$(hk_agent agy u5_wquiet)
+    t set -p -t "$AW" @cntctr_parent "$PAR"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wquiet","text":"run until the background job exits"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    t send-keys -t "$AW" -l "$footer"
+    t send-keys -t "$AW" Enter
+    expect_screen "T6 quiet worker shows busy footer" "$AW" "$footer"
+    t set -pu -t "$AW" @cntctr_srv
+    : > "$idle_log"
+    PATH="$TMPD/tmux-fixtures:$PATH" CNTCTR_TEST_IDLE_LOG="$idle_log" CNTCTR_WAKE_SEC=1 daemon_start "$AW"
+    watch_fifo="${TMPDIR:-/tmp}/cntctr-$(id -u)/tools/$DPID.fifo"
+    waitfor "T6 quiet worker watcher is listening" '[ -p "$watch_fifo" ]'
+    hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}' >/dev/null
+    sqx "$CNTCTR_DB" "UPDATE hook_sessions SET at=strftime('%s','now')-121 WHERE pane='$AW'"
+    waitfor "T6 watcher rechecks the busy footer after the deadline" '[ "$(grep -Fc -- "capture-pane -p -J -t $AW" "$idle_log")" -ge 2 ]'
+    same "T6 busy footer leaves the parent alone" "$(stopped "$T")" 0
+    # Scroll the earlier busy footer outside the 15-line capture tail.
+    t send-keys -t "$AW" Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter Enter
+    t send-keys -t "$AW" -l '? for shortcuts Gemini 3.8 Flash · high'
+    t send-keys -t "$AW" Enter
+    waitfor "T6 idle footer without another Stop tells the parent" '[ "$(stopped "$T")" = 1 ]'
+    check "T6 notice says how idle was detected" "$(txt "$(call "$PAR" board '{}')")" "u5_wquiet stopped without a reply to task $T (observed idle on screen)"
+    for row in 1 2 3; do
+        wakes=$(grep -c notifications/tools/list_changed "$DOUT")
+        python3 -c 'import os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"x")' "$watch_fifo"
+        waitfor "T6 watcher wake $row processed" '[ "$(grep -c notifications/tools/list_changed "$DOUT")" -gt "$wakes" ]'
+    done
+    same "T6 repeated watcher ticks leave one notice" "$(stopped "$T")" 1
+    a_stop "$AW" NO_TOOL_CALL 0 >/dev/null
+    hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}' >/dev/null
+    same "T6 late real Stop leaves one notice" "$(stopped "$T")" 1
+    daemon_stop
+
+    AW=$(hk_agent agy u5_wquiet_reply)
+    t set -p -t "$AW" @cntctr_parent "$PAR"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wquiet_reply","text":"finish before the deadline"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    t set -pu -t "$AW" @cntctr_srv
+    CNTCTR_WAKE_SEC=1 daemon_start "$AW"
+    watch_fifo="${TMPDIR:-/tmp}/cntctr-$(id -u)/tools/$DPID.fifo"
+    waitfor "T6 answering worker watcher is listening" '[ -p "$watch_fifo" ]'
+    hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}' >/dev/null
+    out=$(call_raw "$AW" reply "{\"id\":\"$T\",\"text\":\"finished\"}")
+    same "T6 worker replies before deadline" "$(iserr "$out")" false
+    sqx "$CNTCTR_DB" "UPDATE hook_sessions SET at=strftime('%s','now')-121 WHERE pane='$AW'"
+    for row in 1 2; do
+        wakes=$(grep -c notifications/tools/list_changed "$DOUT")
+        python3 -c 'import os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"x")' "$watch_fifo"
+        waitfor "T6 answering worker watcher wake $row processed" '[ "$(grep -c notifications/tools/list_changed "$DOUT")" -gt "$wakes" ]'
+    done
+    same "T6 reply before deadline suppresses notice" "$(stopped "$T")" 0
+    daemon_stop
+
     for width in 40 80; do
         worker="u5_wbg2_$width"
         AW=$(hk_agent agy "$worker"); t set -p -t "$AW" @cntctr_parent "$PAR"
@@ -2597,7 +2654,7 @@ f6_9() {
     sockpath=$(t display -p '#{socket_path}')
     rm -f "$d" "$d-wal" "$d-shm"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F9 a new database carries a schema version" "$(sqx "$d" 'PRAGMA user_version')" 10
+    same "F9 a new database carries a schema version" "$(sqx "$d" 'PRAGMA user_version')" 12
     same "F9 and the machine row" "$(sqx "$d" "SELECT count(*) FROM meta WHERE k='machine'")" 1
     sqx "$d" "DELETE FROM meta WHERE k='machine'"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
@@ -2605,10 +2662,10 @@ f6_9() {
     sqx "$d" "ALTER TABLE mail DROP COLUMN socket; ALTER TABLE task_gate DROP COLUMN answered; PRAGMA user_version=0"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
     same "F9 an older database gets its columns back" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" "SELECT count(*) FROM pragma_table_info('task_gate') WHERE name='answered'")" 11
-    same "F9 and the current version" "$(sqx "$d" 'PRAGMA user_version')" 10
+    same "F9 and the current version" "$(sqx "$d" 'PRAGMA user_version')" 12
     sqx "$d" "ALTER TABLE mail DROP COLUMN wake_attempts; PRAGMA user_version=6"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F9 version six migrates the durable wake counter" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='wake_attempts'")$(sqx "$d" 'PRAGMA user_version')" 110
+    same "F9 version six migrates the durable wake counter" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='wake_attempts'")$(sqx "$d" 'PRAGMA user_version')" 112
     sqx "$d" "ALTER TABLE mail DROP COLUMN lease_until;
       INSERT INTO posts(rowid,scope,sender,text,at) VALUES(41,'scope','sender','first',1),(42,'scope','sender','last',2);
       INSERT INTO mail(post,name,pane,socket,state,shown,wake_attempts,staged_turn)
@@ -2693,7 +2750,7 @@ f7_2() {
     same "F7.2 and is not migrated by this build" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")" 0
     sqx "$d" "PRAGMA user_version=0"
     CNTCTR_DB=$d TMUX="$sockpath,0,0" "$BIN" hook status %0 >/dev/null
-    same "F7.2 an older database is migrated and stamped" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" 'PRAGMA user_version')" 110
+    same "F7.2 an older database is migrated and stamped" "$(sqx "$d" "SELECT count(*) FROM pragma_table_info('mail') WHERE name='socket'")$(sqx "$d" 'PRAGMA user_version')" 112
 }
 
 # f7_3: an abandoned user's claim is protected until its lease expires.
@@ -3774,7 +3831,7 @@ code_kb_run() {
     # 1. Existing v0.1.0 DB migration creates all 4 code_* tables and stamps the current version
     sqlite3 "$mig" < tests/schema_v0.1.0.sql
     CNTCTR_DB="$mig" "$BIN" _test-code-kb server-list "" >/dev/null 2>&1
-    same "code-kb migration stamps user_version 10" "$(sq "$mig" 'PRAGMA user_version')" 10
+    same "code-kb migration stamps user_version 12" "$(sq "$mig" 'PRAGMA user_version')" 12
     same "code-kb migration creates all 4 code_* tables" \
         "$(sq "$mig" "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'code_%' ORDER BY name)")" \
         "code_catalogs,code_grants,code_runs,code_servers"

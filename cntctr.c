@@ -805,6 +805,7 @@ static const char *BUSY[] = {"esc to interrupt", "esc to cancel", "[1-9][0-9]* t
 static regex_t limit_re[sizeof LIMITS / sizeof *LIMITS], busy_re[sizeof BUSY / sizeof *BUSY], resets_re;
 
 enum pstate { P_IDLE, P_BUSY, P_PERMISSION, P_LIMITED, P_DEAD };
+enum { HOOK_SCREEN_AGE_SEC = 120, AGY_IDLE_RECHECK_SEC = 5 };
 static const char *PSTATE[] = {"idle", "busy", "permission", "limited", "dead"};
 
 /* Last 15 lines of `pane` (caller frees), or NULL if the pane is gone. */
@@ -1581,7 +1582,7 @@ static enum pstate hook_event_state(const char *harness, const char *last_event,
         s = P_PERMISSION;
     }
     const char *max_age_env = getenv("CNTCTR_HOOK_MAX_AGE_SEC");
-    int max_age = max_age_env ? atoi(max_age_env) : 120;
+    int max_age = max_age_env ? atoi(max_age_env) : HOOK_SCREEN_AGE_SEC;
     *needs_screen = ((!strcmp(harness, "agy") || !strcmp(harness, "codex")) && s != P_IDLE) || ((s == P_BUSY || s == P_PERMISSION) && now - at > max_age);
     return s;
 }
@@ -1916,7 +1917,7 @@ static void remember_reply(const char *id, const char *to, const char *sender, c
 }
 
 /* The agent in `pane` answered task `task`: its staged or pending mail for that task is delivered. */
-static void mail_answered(const char *task) {
+static void mail_answered(const char *task, const char *pane) {
     char *err = NULL;
     sqlite3 *db = kb(&err);
     free(err);
@@ -1926,6 +1927,17 @@ static void mail_answered(const char *task) {
      * (waiting sender, buffer, board), @cntctr_to_<task> may stay set until the sender's wait ends. */
     if (sqlite3_prepare_v2(db, "INSERT INTO task_gate(task, answered) VALUES(?1, 1) ON CONFLICT(task) DO UPDATE SET answered=1", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, task, -1, SQLITE_TRANSIENT);
+        sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "UPDATE hook_sessions SET agy_idle_tasks=trim(replace(' '||agy_idle_tasks||' ',' '||?1||' ',' '))"
+            " WHERE socket=?2 AND pane=?3 AND instr(' '||agy_idle_tasks||' ',' '||?1||' ')>0",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, task, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, self_socket, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, pane, -1, SQLITE_TRANSIENT);
         sqlite3_step(st);
     }
     sqlite3_finalize(st);
@@ -2059,7 +2071,7 @@ static int tool_reply(json_object *a, char **res) {
     sqlite3_finalize(st);
     st = NULL;
     if (!err) {
-        mail_answered(id);
+        mail_answered(id, to);
         remember_reply(id, to, sender, scope, text, a);
     }
 done:
@@ -3903,7 +3915,16 @@ static void notify_fifos(char event) {
 
 static void notify_all(void) { notify_fifos('x'); }
 
+static void wake_idle_watcher(long pid) {
+    char dir[4096], path[4200];
+    if (fifo_dir(dir) != 0) return;
+    snprintf(path, sizeof path, "%s/%ld.fifo", dir, pid);
+    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) { write(fd, "m", 1); close(fd); }
+}
+
 static void wake_pending(sqlite3 *db, const char *socket, const char *pane, const char *name, const char *scope);
+static int watch_held_stop(sqlite3 *db);
 static char *tmux_socket(void);
 static int wake_sec(void);
 static void broken_pointer(sqlite3 *db, const char *socket, const char *pane, const char *name, long long mail);
@@ -4090,6 +4111,8 @@ static int redeliver_mail(void) {
         if (waiting || deadline < 0 || (deadline > 0 && deadline <= now)) seconds = interval;
         if (deadline > now && (seconds < 0 || deadline - scanned < seconds))
             seconds = deadline <= scanned ? 0 : deadline - scanned > INT_MAX ? INT_MAX : (int)(deadline - scanned);
+        int idle_delay = watch_held_stop(db);
+        if (idle_delay >= 0 && (seconds < 0 || idle_delay < seconds)) seconds = idle_delay;
         sqlite3_close(db);
     } else seconds = interval;
     /* A deadline created while we sleep (a pointer attach stages a lease) sends no signal; this read-only recheck finds it. */
@@ -4710,6 +4733,7 @@ static int record_hook(sqlite3 *db, const char *socket, const char *pane, const 
         "ON CONFLICT(socket,pane) DO UPDATE SET "
         "generation=CASE WHEN " FRESH " OR hook_sessions.generation='' THEN excluded.generation ELSE hook_sessions.generation END,"
         "event_seq=hook_sessions.event_seq+1,"
+        "agy_idle_tasks='',agy_idle_pane_pid=0,"
         "prompt_seen=CASE WHEN " FRESH " THEN excluded.prompt_seen ELSE max(hook_sessions.prompt_seen,excluded.prompt_seen) END,"
         "stop_seen=CASE WHEN " FRESH " THEN excluded.stop_seen ELSE max(hook_sessions.stop_seen,excluded.stop_seen) END,"
         "wake_reserved=CASE WHEN ?7 OR " FRESH " THEN 0 ELSE hook_sessions.wake_reserved END,"
@@ -4901,7 +4925,7 @@ static int wake_agent(sqlite3 *db, const char *socket, const char *pane, const c
     int needs_screen;
     enum pstate st = hook_event_state(r.harness, r.last_event, r.stop_blocked, r.at, now, &needs_screen);
     const char *max_age = getenv("CNTCTR_HOOK_MAX_AGE_SEC");
-    if (!r.broken && st != P_IDLE && now - r.at <= (max_age ? atoi(max_age) : 120)) return 0;
+    if (!r.broken && st != P_IDLE && now - r.at <= (max_age ? atoi(max_age) : HOOK_SCREEN_AGE_SEC)) return 0;
     char *tail = pane_tail(pane);
     enum pstate on_screen = pane_state_screen(tail, NULL);
     free(tail);
@@ -5219,11 +5243,13 @@ static int pane_has_bg_tasks(const char *pane) {
 
 /* ---- the Stop gate (H5): what tmux knows about this agent, read in one invocation ---- */
 
+enum { GATE_TASKS = 16, GATE_TASK_IDS_LEN = GATE_TASKS * 9 + 1 };
+
 struct gate {
     char name[128], parent[32], srv[24], parent_name[128], path[4096], parent_path[4096];
-    struct { char id[16], sender[128]; } task[16];   /* open tasks given to this pane */
+    struct { char id[16], sender[128]; } task[GATE_TASKS];   /* open tasks given to this pane */
     int ntasks;
-    long long seen;
+    long long seen, pane_pid;
 };
 
 static void unquote_value(char *v) {
@@ -5236,17 +5262,23 @@ static void unquote_value(char *v) {
 static int gate_snapshot(const char *pane, struct gate *g) {
     char *out = NULL;
     memset(g, 0, sizeof *g);
-    if (TMUX(NULL, &out, "list-panes", "-a", "-F", "#{pane_id}\t#{@cntctr_name}\t#{@cntctr_parent}\t#{@cntctr_srv}\t#{pane_current_path}", ";", "show", "-s") != 0) {
+    if (TMUX(NULL, &out, "list-panes", "-a", "-F",
+            "#{pane_id}\t#{?pane_dead,0,#{pane_pid}}\t#{@cntctr_name}\t#{@cntctr_parent}\t#{@cntctr_srv}\t#{pane_current_path}",
+            ";", "show", "-s") != 0) {
         free(out);
         return 0;
     }
     char *pristine = out, *save = NULL;   /* strtok cuts its input, so each pass reads its own copy */
     char *pass1 = strdup(pristine), *pass2 = strdup(pristine), *pass3 = strdup(pristine);
     for (char *line = strtok_r(pass1, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {   /* this pane */
-        char *name = strchr(line, '\t'), *parent = name ? strchr(name + 1, '\t') : NULL, *srv = parent ? strchr(parent + 1, '\t') : NULL, *path = srv ? strchr(srv + 1, '\t') : NULL;
+        char *pid = strchr(line, '\t'), *name = pid ? strchr(pid + 1, '\t') : NULL;
+        char *parent = name ? strchr(name + 1, '\t') : NULL, *srv = parent ? strchr(parent + 1, '\t') : NULL,
+             *path = srv ? strchr(srv + 1, '\t') : NULL;
         if (line[0] != '%' || !path) continue;
         *name++ = *parent++ = *srv++ = *path++ = '\0';
+        *pid++ = '\0';
         if (!strcmp(line, pane)) {
+            g->pane_pid = atoll(pid);
             snprintf(g->name, sizeof g->name, "%s", name);
             snprintf(g->parent, sizeof g->parent, "%s", parent);
             snprintf(g->srv, sizeof g->srv, "%s", srv);
@@ -5254,9 +5286,12 @@ static int gate_snapshot(const char *pane, struct gate *g) {
         }
     }
     for (char *line = strtok_r(pass2, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {   /* its parent */
-        char *name = strchr(line, '\t'), *parent = name ? strchr(name + 1, '\t') : NULL, *srv = parent ? strchr(parent + 1, '\t') : NULL, *path = srv ? strchr(srv + 1, '\t') : NULL;
+        char *pid = strchr(line, '\t'), *name = pid ? strchr(pid + 1, '\t') : NULL;
+        char *parent = name ? strchr(name + 1, '\t') : NULL, *srv = parent ? strchr(parent + 1, '\t') : NULL,
+             *path = srv ? strchr(srv + 1, '\t') : NULL;
         if (line[0] != '%' || !path) continue;
         *name++ = *parent++ = *srv++ = *path++ = '\0';
+        *pid = '\0';
         if (*g->parent && !strcmp(line, g->parent)) {
             snprintf(g->parent_name, sizeof g->parent_name, "%s", name);
             snprintf(g->parent_path, sizeof g->parent_path, "%s", path);
@@ -5266,7 +5301,7 @@ static int gate_snapshot(const char *pane, struct gate *g) {
     snprintf(seen_key, sizeof seen_key, "@cntctr_seen_%s ", g->name);
     for (char *line = strtok_r(pass3, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {   /* server options */
         char id[9], val[128];
-        if (sscanf(line, "@cntctr_to_%8[0-9a-f] %127s", id, val) == 2 && g->ntasks < 16) {
+        if (sscanf(line, "@cntctr_to_%8[0-9a-f] %127s", id, val) == 2 && g->ntasks < GATE_TASKS) {
             unquote_value(val);
             if (strcmp(val, pane)) continue;
             snprintf(g->task[g->ntasks].id, sizeof g->task[0].id, "%s", id);
@@ -5349,17 +5384,38 @@ static char *task_reminder(sqlite3 *db, const struct gate *g, const char *socket
     return text;
 }
 
-/* The Stop passed for a worker that still has an unanswered task: tell its parent, once per task. */
-static void tell_parent(sqlite3 *db, const struct gate *g, const char *socket, const char *pane,
-                        const struct recorded_hook *record, const char *reason, int require_reminded) {
-    if (!*g->parent || !*g->parent_name) return;
+/* The caller owns the current hook event's write transaction. */
+static int hold_stop(sqlite3 *db, const char *socket, const char *pane, const char *idle_tasks, long long pane_pid) {
+    sqlite3_stmt *st = NULL;
+    int ok = sqlite3_prepare_v2(db,
+            "UPDATE hook_sessions SET stop_blocked=1,agy_idle_tasks=?3,agy_idle_pane_pid=?4 WHERE socket=?1 AND pane=?2",
+            -1, &st, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(st, 1, socket, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, pane, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, idle_tasks, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 4, pane_pid);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* Tell the parent once per unanswered task. An idle observation also consumes the held Stop. */
+static int tell_parent(sqlite3 *db, const struct gate *g, const char *socket, const char *pane,
+                       const struct recorded_hook *record, const char *reason, int require_reminded, int observed_idle) {
+    int routed = *g->parent && *g->parent_name && g->ntasks;
+    if (!routed && !observed_idle) return 0;
     struct project mine __attribute__((cleanup(free_project))) = {0};
     struct project theirs __attribute__((cleanup(free_project))) = {0};
-    resolve_cwd(db, g->path, &mine);
-    resolve_cwd(db, g->parent_path, &theirs);
-    if (!begin_hook_event(db, socket, pane, record)) return;
+    if (routed) {
+        resolve_cwd(db, g->path, &mine);
+        resolve_cwd(db, g->parent_path, &theirs);
+    }
+    if (!begin_hook_event(db, socket, pane, record)) return 0;
     int told = 0;
-    for (int i = 0; i < g->ntasks; i++) {
+    for (int i = 0; routed && i < g->ntasks; i++) {
+        if (task_gate_flag(db, g->task[i].id, "answered")) continue;
         if (require_reminded && !task_gate_flag(db, g->task[i].id, "reminded")) continue;
         if (!task_gate_set(db, g->task[i].id, "away")) continue;
         char *text = fmt("%s stopped without a reply to task %s (%s)", g->name, g->task[i].id, reason);
@@ -5369,11 +5425,66 @@ static void tell_parent(sqlite3 *db, const struct gate *g, const char *socket, c
         free(text), free(body);
         if (!inserted) {
             sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-            return;
+            return 0;
         }
         told++;
     }
-    if (hook_commit(db, 0) && told) notify_all();
+    if (observed_idle && !hold_stop(db, socket, pane, "", 0)) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return 0;
+    }
+    if (!hook_commit(db, 0)) return 0;
+    if (told) notify_all();
+    return 1;
+}
+
+/* A pending watch belongs to the current generation and event sequence. */
+static int watch_held_stop(sqlite3 *db) {
+    if (!*self_socket || !*self_pane) return -1;
+    sqlite3_stmt *st = NULL;
+    struct recorded_hook record = {0};
+    long long deadline = 0, pane_pid = 0;
+    char tasks[GATE_TASK_IDS_LEN + 2];
+    if (sqlite3_prepare_v2(db, "SELECT generation,event_seq,server_start,at,agy_idle_pane_pid,agy_idle_tasks"
+            " FROM hook_sessions WHERE socket=?1 AND pane=?2 AND agy_idle_tasks!=''", -1, &st, NULL) != SQLITE_OK)
+        return AGY_IDLE_RECHECK_SEC;
+    sqlite3_bind_text(st, 1, self_socket, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, self_pane, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        snprintf(record.generation, sizeof record.generation, "%s", sqlite3_column_text(st, 0));
+        record.seq = sqlite3_column_int64(st, 1);
+        record.server_start = sqlite3_column_int64(st, 2);
+        deadline = sqlite3_column_int64(st, 3) + HOOK_SCREEN_AGE_SEC;
+        pane_pid = sqlite3_column_int64(st, 4);
+        snprintf(tasks, sizeof tasks, " %s ", sqlite3_column_text(st, 5));
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW) return rc == SQLITE_DONE ? -1 : AGY_IDLE_RECHECK_SEC;
+    long long seconds = deadline - time(NULL);
+    if (seconds > 0) return seconds > INT_MAX ? INT_MAX : (int)seconds;
+
+    char *tail = pane_tail(self_pane);
+    enum pstate screen = pane_state_screen(tail, NULL);
+    free(tail);
+
+    struct gate g;
+    if (!gate_snapshot(self_pane, &g)) return AGY_IDLE_RECHECK_SEC;
+    if (g.pane_pid != pane_pid || record.server_start != server_start) {
+        g.ntasks = 0;
+    } else {
+        if (atol(g.srv) != (long)getpid()) return -1;
+        int keep = 0;
+        for (int i = 0; i < g.ntasks; i++) {
+            char key[sizeof g.task[i].id + 2];
+            snprintf(key, sizeof key, " %s ", g.task[i].id);
+            if (strstr(tasks, key)) g.task[keep++] = g.task[i];
+        }
+        g.ntasks = keep;
+        if (g.ntasks && screen != P_IDLE) return AGY_IDLE_RECHECK_SEC;
+    }
+    return tell_parent(db, &g, self_socket, self_pane, &record, "observed idle on screen", 0, 1)
+        ? -1 : AGY_IDLE_RECHECK_SEC;
 }
 
 /* After acknowledgement, a Stop can hold once for pending mail or an open task. */
@@ -5393,18 +5504,20 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
     int bg_tasks = event->bg_tasks;
     if (!event->bg_tasks_known && normal && !strcmp(harness, "agy") && pane_has_bg_tasks(pane)) bg_tasks = 1;
     if (normal && bg_tasks) {
-        if (!record->stop_blocked && begin_hook_event(db, socket, pane, record)) {
-            st = NULL;
-            int busy_ok = sqlite3_prepare_v2(db, "UPDATE hook_sessions SET stop_blocked=1 WHERE socket=?1 AND pane=?2",
-                                             -1, &st, NULL) == SQLITE_OK;
-            if (busy_ok) {
-                sqlite3_bind_text(st, 1, socket, -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(st, 2, pane, -1, SQLITE_TRANSIENT);
-                busy_ok = sqlite3_step(st) == SQLITE_DONE;
+        int watch = worker && g.ntasks && g.pane_pid > 0 && !strcmp(harness, "agy");
+        if ((!record->stop_blocked || watch) && begin_hook_event(db, socket, pane, record)) {
+            char tasks[GATE_TASK_IDS_LEN] = "";
+            size_t len = 0;
+            for (int i = 0; watch && i < g.ntasks; i++) {
+                const char *id = g.task[i].id;
+                if (task_gate_flag(db, id, "answered") || task_gate_flag(db, id, "away")) continue;
+                len += snprintf(tasks + len, sizeof tasks - len, "%s%s", len ? " " : "", id);
             }
-            sqlite3_finalize(st);
-            if (busy_ok) hook_commit(db, 1);
-            else sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            if (hold_stop(db, socket, pane, tasks, len ? g.pane_pid : 0)) {
+                if (hook_commit(db, 1) && len) wake_idle_watcher(atol(g.srv));
+            } else {
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            }
         }
         return NULL;
     }
@@ -5453,7 +5566,7 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
         /* an agy end that is none of these (a reason this code does not know) gave no reminder and tells the parent nothing */
         const char *r = event->reason;
         int immediate = !strcmp(r, "ERROR") || !strcmp(r, "USER_CANCELED");
-        tell_parent(db, &g, socket, pane, record, immediate ? r : "no reply after one reminder", !immediate);
+        tell_parent(db, &g, socket, pane, record, immediate ? r : "no reply after one reminder", !immediate, 0);
     }
     if (!answer) {   /* mail still waits (after an error, or past the first Stop): the agent's own server wakes it */
         st = NULL;
