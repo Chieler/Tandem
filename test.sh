@@ -7116,8 +7116,8 @@ sleep 0.5
 pid=$(txt "$(call "$IDLE" send '{"to":"st-pend","text":"pending"}')" | sed 's/sent id=//')
 out=$(txt "$(call "$IDLE" list '{}')")
 check "list shows permission" "$out" "st-perm test $PERM alive permission"
-check "list shows open task id" "$out" "st-pend test $PEND alive"
-check "open task listed" "$out" "tasks=$pid"
+pending_line=$(printf '%s\n' "$out" | sed -n "/^st-pend test $PEND alive /p")
+check "list shows open task id on the recipient's row" "$pending_line" "tasks=$pid"
 t kill-pane -t "$PERM"; t kill-pane -t "$PEND"
 
 # ---- send ----
