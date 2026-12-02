@@ -3124,6 +3124,23 @@ static void escalate(sqlite3 *db, const char *key, const char *name, int version
     if (kb_tool_escalate(db, key, name, version) == 1) needs_human(db, key, name, version, why);
 }
 
+#ifdef CNTCTR_TEST_HOOKS
+/* Pause at the named site until <CNTCTR_TEST_BARRIER>.go exists (creating .ready first), so tests can change the world
+ * between a decision and its commit deterministically. Bounded: gives up after 30 s. */
+static void test_barrier(const char *site) {
+    const char *path = getenv("CNTCTR_TEST_BARRIER"), *at = getenv("CNTCTR_TEST_BARRIER_AT");
+    if (!path || !*path || !at || strcmp(at, site) != 0) return;
+    char *ready = fmt("%s.ready", path), *go = fmt("%s.go", path);
+    int fd = open(ready, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 3000 && access(go, F_OK) != 0; i++) usleep(10000);
+    free(ready);
+    free(go);
+}
+#else
+#define test_barrier(site) ((void)0)
+#endif
+
 /* Review `name` v`version`: copy the project, start a reviewer on another model in the copy, and bind it.
  * Returns the text for the author. */
 static char *start_review(sqlite3 *db, const struct project *p, const char *name, int version, const char *author_model) {
@@ -3201,8 +3218,7 @@ static char *start_review(sqlite3 *db, const struct project *p, const char *name
         free(res);
     } else {
         untrack(sid);   /* the reviewer answers with tool_verdict, not reply */
-        const char *hold = getenv("CNTCTR_TEST_HOLD_BIND");
-        if (hold) sleep((unsigned)atoi(hold));
+        test_barrier("review-prebind");
         if (kb_tool_bind(db, p->key, name, version, pane, route_pick(h, tier, 0), path) != 1) {
             review_cleanup(pane, path);   /* a supersede or revoke won; its status stays */
             r = fmt("%s v%d was superseded or revoked before its review started", name, version);
@@ -3263,7 +3279,13 @@ struct cleanup { char pane[32], root[4096]; };
 /* A finished review is closed 5 s later, so the verdict's answer reaches the reviewer's harness first. */
 static void *cleanup_later(void *arg) {
     struct cleanup *c = arg;
-    sleep(5);
+#ifdef CNTCTR_TEST_HOOKS
+    const char *barrier_at = getenv("CNTCTR_TEST_BARRIER_AT");
+    if (barrier_at && !strcmp(barrier_at, "review-postverdict"))
+        test_barrier("review-postverdict");
+    else
+#endif
+        sleep(5);
     review_cleanup(c->pane, c->root);
     free(c);
     return NULL;
@@ -5933,23 +5955,6 @@ static char *code_tool_suggestions(json_object *tools, const char *typed) {
     return sug;
 }
 
-#ifdef CNTCTR_TEST_HOOKS
-/* Pause at the named site until <CNTCTR_TEST_BARRIER>.go exists (creating .ready first), so tests can change the world
- * between a decision and its commit deterministically. Bounded: gives up after 30 s. */
-static void code_test_barrier(const char *site) {
-    const char *path = getenv("CNTCTR_TEST_BARRIER"), *at = getenv("CNTCTR_TEST_BARRIER_AT");
-    if (!path || !*path || !at || strcmp(at, site) != 0) return;
-    char *ready = fmt("%s.ready", path), *go = fmt("%s.go", path);
-    int fd = open(ready, O_WRONLY | O_CREAT, 0600);
-    if (fd >= 0) close(fd);
-    for (int i = 0; i < 3000 && access(go, F_OK) != 0; i++) usleep(10000);
-    free(ready);
-    free(go);
-}
-#else
-#define code_test_barrier(site) ((void)0)
-#endif
-
 /* A grant request after validation: where it applies, which table kind, and the class the rule would bind. */
 struct code_grant_plan {
     struct code_target t;
@@ -6351,7 +6356,7 @@ static int tool_code_grant(json_object *a, char **res) {
         }
         struct kb_code_grant_guard guard = { pl.t.virt ? NULL : pl.t.name, pl.snapshot, pl.t.owner, pl.policy_key,
                                              pl.destructive ? pl.policy_key : NULL, 1 };
-        code_test_barrier("grant-precommit");
+        test_barrier("grant-precommit");
         int prc = kb_code_grant_put_checked(db, root, pl.t.reg_id, server, pattern, pl.kind, level, pl.cag, code_granter(),
                                             reason ? reason : "", 1, &guard);
         code_grant_plan_free(&pl);
@@ -6391,7 +6396,7 @@ static int tool_code_revoke(json_object *a, char **res) {
         if (kb_code_grant_inspect(db, root, t.reg_id, pattern, kind, &has_human, &prot) != 0) { free(snap); rc = fail(res, fmt("database error checking existing rules")); break; }
         if (has_human) { free(snap); rc = fail(res, fmt("a human set this rule; ask the user")); break; }
         struct kb_code_grant_guard guard = { t.virt ? NULL : t.name, snap, t.owner, NULL, NULL, 1 };
-        code_test_barrier("revoke-precommit");
+        test_barrier("revoke-precommit");
         int drc = kb_code_grant_del_checked(db, root, t.reg_id, pattern, kind, 1, &guard);
         free(snap);
         if (drc > 0) { notify_all(); rc = ok(res, fmt("revoked %s.%s", server, pattern)); break; }
@@ -7027,7 +7032,7 @@ static int code_grant_cmd(int argc, char **argv) {
             approved = 1;
         }
         struct kb_code_grant_guard guard = { pl.t.virt ? NULL : pl.t.name, pl.snapshot, pl.t.owner, NULL, NULL, approved };
-        code_test_barrier("grant-precommit");
+        test_barrier("grant-precommit");
         int prc = kb_code_grant_put_checked(db, proj, pl.t.reg_id, server, pattern, pl.kind, level, pl.cag, "human", reason, 0, &guard);
         code_grant_plan_free(&pl);
         if (prc == 0) {
@@ -7093,7 +7098,7 @@ static int code_revoke_cmd(int argc, char **argv) {
             approved = 1;
         }
         struct kb_code_grant_guard guard = { t.virt ? NULL : t.name, snap, t.owner, NULL, NULL, approved };
-        code_test_barrier("revoke-precommit");
+        test_barrier("revoke-precommit");
         int drc = kb_code_grant_del_checked(db, proj, t.reg_id, pattern, kind, 0, &guard);
         free(snap);
         code_target_free(&t);

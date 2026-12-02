@@ -3,9 +3,9 @@
 set -u
 BIN=$(cd "$(dirname "${BIN:-./cntctr}")" && pwd)/$(basename "${BIN:-./cntctr}")
 if [ "${ONLY:-}" = cli ]; then BIN="$BIN" exec bash "$(dirname "$0")/test-cli.sh"; fi
-TMPD=$(mktemp -d)
+TMPD=$(mktemp -d /tmp/fa.XXXX) || exit 1
 INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test"}}}'
-mkdir "$TMPD/bin" "$TMPD/home"
+mkdir "$TMPD/bin" "$TMPD/home" "$TMPD/tmux-fixtures"
 # Fake agents are `cat` on a terminal. Real harnesses (Claude Code, codex, agy) turn bracketed
 # paste on, which the H7 paste guard needs; so a cat that reads a terminal turns it on first.
 # Plain `cat` in pipes and heredocs is untouched. U25, U26 and the plain shells keep their own programs.
@@ -16,7 +16,7 @@ exec /bin/cat "$@"
 EOF
 chmod +x "$TMPD/bin/cat"
 REAL_TMUX=$(command -v tmux)
-cat > "$TMPD/bin/tmux" <<EOF
+cat > "$TMPD/tmux-fixtures/tmux" <<EOF
 #!/bin/sh
 if [ -n "\$U24_CAPTURE_LOG" ]; then
     for a in "\$@"; do
@@ -57,7 +57,7 @@ if [ -n "\$HOOK_GATE_BARRIER" ]; then
 fi
 exec "$REAL_TMUX" "\$@"
 EOF
-chmod +x "$TMPD/bin/tmux"
+chmod +x "$TMPD/tmux-fixtures/tmux"
 FSH='printf "\033[?2004h"; exec sh'   # a fake agent that is a shell, same reason
 export HOME="$TMPD/home"   # fleet tools keep their cache under ~/.cache
 export CNTCTR_TEST_ANCESTOR_STOP_PID=$$   # cli_admin_guard stops its ancestor walk at the test shell
@@ -82,6 +82,7 @@ sq() { sqlite3 -cmd '.timeout 5000' "$@" || { echo "FATAL: sqlite3 failed: $*" >
 check() { case $2 in *"$3"*) ok_ ;; *) bad "$1" "  want substring: $3" "  got: $2" ;; esac; }
 refute() { case $2 in *"$3"*) bad "$1" "  unexpected: $3" ;; *) ok_ ;; esac; }
 
+waitfor() { local d=$1; shift; for _ in $(seq 150); do eval "$@" && { ok_; return; }; sleep 0.1; done; bad "$d"; }
 # rpc <line>...: feed raw JSON-RPC lines to one cntctr process, print its output
 rpc() { printf '%s\n' "$@" | "$BIN"; }
 # call <pane> <tool> <args-json>: run one tool as the agent in <pane>, print the response line
@@ -152,9 +153,10 @@ newpane() {
     local name=$1 pane; shift
     [ $# -gt 0 ] || set -- cat
     pane=$(t new-window -d -n "$name" -P -F '#{pane_id}' "$@")
-    t set -p -t "$pane" @cntctr_name "$name"
-    t set -p -t "$pane" @cntctr_harness test
-    t set -p -t "$pane" @cntctr_srv $$   # a live pid: as if a 0.4.0 server served the pane (f7_1 unsets it)
+    # A live PID stands in for a 0.4.0 server (f7_1 unsets it).
+    t set -p -t "$pane" @cntctr_name "$name" \; \
+        set -p -t "$pane" @cntctr_harness test \; \
+        set -p -t "$pane" @cntctr_srv $$
     echo "$pane"
 }
 
@@ -1088,7 +1090,7 @@ u24_run() {
     local first_pane; first_pane=$(echo "$panes" | awk '{print $1}')
     local start_ms end_ms elapsed out
     start_ms=$(python3 -c "import time; print(int(time.time()*1000))")
-    out=$(call_raw "$first_pane" list '{}')   # not call: its restore of @cntctr_srv is test bookkeeping, not part of the answer time
+    out=$(PATH="$TMPD/tmux-fixtures:$PATH" call_raw "$first_pane" list '{}')   # not call: its restore of @cntctr_srv is test bookkeeping, not part of the answer time
     end_ms=$(python3 -c "import time; print(int(time.time()*1000))")
     elapsed=$((end_ms - start_ms))
 
@@ -1702,7 +1704,7 @@ u5p3_run() {
     # never more than the one line: three sends in a row to one idle agent type one line
     P=$(hk_agent claude u5_e2)
     for task in 1 2 3; do call "$S" send "{\"to\":\"u5_e2\",\"text\":\"burst $task\"}" >/dev/null; done
-    sleep 1
+    expect_screen "burst submits its first pointer" "$P" "[cntctr mail id="
     same "no more than the one line: three sends in a row type one line" "$(screen_lines "$P" | wc -l | tr -d ' ')" 1
     refute "the pane never shows an envelope" "$(screen "$P")" "[cntctr from="
     same "all three mails are stored" "$(sqx "$CNTCTR_DB" "SELECT count(*) FROM mail WHERE pane='$P' AND state='pending'")" 3
@@ -1760,7 +1762,6 @@ EOF
     out=$(txt "$(call "$S" send '{"to":"u5_f1","text":"mail for a busy agent"}')")
     check "U15 send to a busy agent is accepted" "$out" "sent id="
     task=${out#sent id=}; id=$(mailid "$task")
-    sleep 0.5
     same "U15 nothing is typed into the pane of a busy agent" "$(screen "$P")" "$before"
     same "U15 the mail waits, uncounted" "$(mstate "$id")" "pending/0/0"
     ans=$(c_stop "$P")
@@ -1777,7 +1778,6 @@ EOF
     before=$(screen "$Q")
     out=$(txt "$(call "$S" send '{"to":"u5_f2","text":"mail for a busy agy"}')")
     task=${out#sent id=}; id=$(mailid "$task")
-    sleep 0.5
     same "U15 agy: nothing is typed into a busy agent" "$(screen "$Q")" "$before"
     ans=$(a_stop "$Q" NO_TOOL_CALL)
     same "U15 agy: the Stop hook continues the turn" "$(printf '%s' "$ans" | jq -r '.decision')" continue
@@ -1787,7 +1787,6 @@ EOF
     c_perm "$P" >/dev/null
     before=$(screen "$P")
     call "$S" send '{"to":"u5_f3","text":"mail during a permission prompt"}' >/dev/null
-    sleep 0.5
     same "U15 nothing is typed while a permission event is the last event" "$(screen "$P")" "$before"
     P=$(hk_agent claude u5_f4)
     t send-keys -t "$P" "* Working (12s * esc to interrupt)" Enter
@@ -1795,7 +1794,6 @@ EOF
     before=$(screen "$P")
     out=$(txt "$(call "$S" send '{"to":"u5_f4","text":"mail for a screen that says busy"}')")
     task=${out#sent id=}; id=$(mailid "$task")
-    sleep 0.5
     same "U15 nothing is typed when the screen says busy although the event says idle" "$(screen "$P")" "$before"
     same "U15 the wake is not left reserved" "$(sqx "$CNTCTR_DB" "SELECT wake_reserved FROM hook_sessions WHERE pane='$P'")" 0
     same "U15 the mail waits" "$(mstate "$id")" "pending/0/0"
@@ -1805,8 +1803,9 @@ EOF
     local pa pb
     call "$S" send '{"to":"u5_g1","text":"race text one"}' > "$TMPD/u12_a" & pa=$!
     call "$S2" send '{"to":"u5_g1","text":"race text two"}' > "$TMPD/u12_b" & pb=$!
-    wait $pa $pb
-    sleep 0.5
+    wait "$pa" || bad "U12 first concurrent sender exited unsuccessfully"
+    wait "$pb" || bad "U12 second concurrent sender exited unsuccessfully"
+    expect_screen "U12 concurrent sends submit a pointer" "$P" "[cntctr mail id="
     same "U12 both sends are accepted" "$(txt "$(cat "$TMPD/u12_a")" | grep -c 'sent id='),$(txt "$(cat "$TMPD/u12_b")" | grep -c 'sent id=')" "1,1"
     same "U12 one line in the pane" "$(screen_lines "$P" | wc -l | tr -d ' ')" 1
     id=$(sqx "$CNTCTR_DB" "SELECT post FROM mail WHERE pane='$P' AND presentations=1")
@@ -2850,7 +2849,7 @@ lease_early_prompt() {
         first=$(mailput "$P" l0000001 "$(mail_text l0000001 "$kind first row")" 0)
         bar="$TMPD/$kind-enter"
         : > "$bar"
-        CNTCTR_TEST_MAIL_ENTER="$bar" CNTCTR_TEST_MAIL_WHEN=after \
+        PATH="$TMPD/tmux-fixtures:$PATH" CNTCTR_TEST_MAIL_ENTER="$bar" CNTCTR_TEST_MAIL_WHEN=after \
             call "$S" send "{\"to\":\"lease_$kind\",\"text\":\"$kind pointer body\"}" > "$bar.out" &
         job=$!
         wait_for_mail_enter "$bar.ready"
@@ -2998,7 +2997,7 @@ lease_late_terminal() {
     S=$(newpane lease_terminal_sender); P=$(newpane "lease_late_$reconciling")
     bar="$TMPD/terminal-enter-$reconciling"
     : > "$bar"
-    CNTCTR_TEST_MAIL_ENTER="$bar" CNTCTR_TEST_MAIL_WHEN=before \
+    PATH="$TMPD/tmux-fixtures:$PATH" CNTCTR_TEST_MAIL_ENTER="$bar" CNTCTR_TEST_MAIL_WHEN=before \
         call "$S" send "{\"to\":\"lease_late_$reconciling\",\"text\":\"late submission lease body\"}" > "$bar.out" &
     job=$!
     wait_for_mail_enter "$bar.ready"
@@ -3077,7 +3076,7 @@ lease_idle_watcher() {
     local P log before
     P=$(newpane lease_idle_watcher)
     log="$TMPD/idle-tmux.log"
-    CNTCTR_WAKE_SEC=1 CNTCTR_TEST_IDLE_LOG="$log" daemon_start "$P"
+    PATH="$TMPD/tmux-fixtures:$PATH" CNTCTR_WAKE_SEC=1 CNTCTR_TEST_IDLE_LOG="$log" daemon_start "$P"
     daemon_hello
     # count from after the hello reply: answering it makes the last startup tmux call
     # (the unread count's @cntctr_seen_ lookup), which a fixed sleep misses on a busy machine
@@ -3460,7 +3459,7 @@ b_race_snapshot() {
     expire_mail "$renewed"
 
     barrier="$TMPD/race_gate"
-    HOOK_GATE_BARRIER="$barrier" "$TMPD/race_driver" "$sock" "$p" "$pid" > "$TMPD/race_answer" &
+    PATH="$TMPD/tmux-fixtures:$PATH" HOOK_GATE_BARRIER="$barrier" "$TMPD/race_driver" "$sock" "$p" "$pid" > "$TMPD/race_answer" &
     driver=$!
     for i in $(seq 1 100); do
         [ -e "$barrier.ready" ] && break
@@ -6969,6 +6968,72 @@ if [ "${ONLY:-}" = code-e2e ]; then
     [ "$fail" -eq 0 ]; exit $?
 fi
 
+install_fake_agents() {
+cat > "$TMPD/bin/claude" <<'EOF'
+#!/bin/sh
+# Fake harness: show the task, then answer it through cntctr like a worker would.
+for a; do flags="${flags-} ${task-}"; task=$a; done    # the task is the last argument
+[ "$(basename "$0")" = codex ] && unset TMUX_PANE    # Codex hides TMUX_PANE from MCP servers
+printf 'flags:%s\n%s\n' "$flags" "$task"
+case $task in *toolcheck*)
+    # Fleet tool reviewer: use the tool, then give a verdict. CNTCTR_TEST_VERDICT: approve (default), reject,
+    # escalate or none; CNTCTR_TEST_FAST: ask for a verdict before the review is bound. Notes go to $D/rev-<tool>.*
+    D=$(dirname "$CNTCTR_DB")
+    tn=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\1/p')
+    tv=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\2/p')
+    mode=${CNTCTR_TEST_VERDICT-approve}
+    # ask <tool> <args>: sets R to the reply text. The cntctr keeps running on fd 4, so its cleanup thread can finish.
+    ask() {
+        exec 4>&-
+        f=$(mktemp -u "$D/rv.XXXXXX"); mkfifo "$f"
+        CNTCTR_TEST_BARRIER="$f" CNTCTR_TEST_BARRIER_AT=review-postverdict \
+            "$BIN" < "$f" > "$f.out" &
+        exec 4> "$f"
+        printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$INIT" "$1" "$2" >&4
+        for _ in $(seq 100); do jq -e 'select(.id == 2)' "$f.out" >/dev/null 2>&1 && break; sleep 0.1; done
+        R=$(jq -r 'select(.id == 2) | .result.content[0].text' "$f.out")
+        # Acknowledge only after reading the verdict so the worker can clean up.
+        if [ "$1" = tool_verdict ]; then
+            printf '%s\n' "$R" > "$D/rev-$tn.last"
+            : > "$f.go"
+        fi
+    }
+    [ "$mode" = none ] && exec cat
+    vargs="{\"name\":\"$tn\",\"version\":$tv,\"verdict\":\"$mode\",\"reason\":\"reviewer says $mode\"}"
+    if [ -n "${CNTCTR_TEST_FAST-}" ]; then
+        ask tool_verdict "$vargs"; printf '%s\n' "$R" > "$D/rev-$tn.first"
+    fi
+    for _ in $(seq 30); do
+        ask use "{\"tool\":\"$tn\",\"args\":{}}"
+        case $R in *"not bound yet"*) sleep 0.05 ;; *) break ;; esac
+    done
+    printf '%s\n' "$R" > "$D/rev-$tn.use"
+    for _ in $(seq 30); do
+        ask tool_verdict "$vargs"
+        case $R in *"not bound yet"*) sleep 0.05 ;; *) break ;; esac
+    done
+    exec cat ;;
+esac
+id=$(printf '%s\n' "$task" | sed -n 's/^\[cntctr from=[^ ]* id=\([0-9a-f]\{8\}\)\]$/\1/p')
+sleep 0.5                                            # real harnesses take seconds to start
+printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"id":"%s","text":"done %s"}}}\n' \
+    "$INIT" "$id" "$id" | "$BIN" >/dev/null
+exec cat
+EOF
+chmod +x "$TMPD/bin/claude"
+ln -s claude "$TMPD/bin/codex"
+ln -s claude "$TMPD/bin/agy"
+cat > "$TMPD/bin/headroom" <<'EOF'
+#!/bin/sh
+# Fake headroom: headroom wrap <tool> -- <args>
+echo "wrapped:$2"
+tool=$2; shift 2; [ "$1" = -- ] && shift
+exec "$tool" "$@"
+EOF
+chmod +x "$TMPD/bin/headroom"
+
+}
+
 if [ "${ONLY:-}" != "m3" ]; then
 
 u28_run
@@ -7317,65 +7382,7 @@ expect_screen "paneless reply is signed with the receiver's name" "$S" "[cntctr 
 expect_screen "paneless reply text" "$S" "paneless answer"
 
 # ---- spawn and kill ----
-cat > "$TMPD/bin/claude" <<'EOF'
-#!/bin/sh
-# Fake harness: show the task, then answer it through cntctr like a worker would.
-for a; do flags="${flags-} ${task-}"; task=$a; done    # the task is the last argument
-[ "$(basename "$0")" = codex ] && unset TMUX_PANE    # Codex hides TMUX_PANE from MCP servers
-printf 'flags:%s\n%s\n' "$flags" "$task"
-case $task in *toolcheck*)
-    # Fleet tool reviewer: use the tool, then give a verdict. CNTCTR_TEST_VERDICT: approve (default), reject,
-    # escalate or none; CNTCTR_TEST_FAST: ask for a verdict before the review is bound. Notes go to $D/rev-<tool>.*
-    D=$(dirname "$CNTCTR_DB")
-    tn=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\1/p')
-    tv=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\2/p')
-    mode=${CNTCTR_TEST_VERDICT-approve}
-    # ask <tool> <args>: sets R to the reply text. The cntctr keeps running on fd 4, so its cleanup thread can finish.
-    ask() {
-        exec 4>&-
-        f=$(mktemp -u "$D/rv.XXXXXX"); mkfifo "$f"
-        "$BIN" < "$f" > "$f.out" &
-        exec 4> "$f"
-        printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$INIT" "$1" "$2" >&4
-        for _ in $(seq 100); do jq -e 'select(.id == 2)' "$f.out" >/dev/null 2>&1 && break; sleep 0.1; done
-        R=$(jq -r 'select(.id == 2) | .result.content[0].text' "$f.out")
-    }
-    [ -n "${CNTCTR_TEST_FAST-}" ] || sleep 0.5
-    [ "$mode" = none ] && exec cat
-    vargs="{\"name\":\"$tn\",\"version\":$tv,\"verdict\":\"$mode\",\"reason\":\"reviewer says $mode\"}"
-    if [ -n "${CNTCTR_TEST_FAST-}" ]; then
-        ask tool_verdict "$vargs"; printf '%s\n' "$R" > "$D/rev-$tn.first"
-    fi
-    for _ in $(seq 30); do
-        ask use "{\"tool\":\"$tn\",\"args\":{}}"
-        case $R in *"not bound yet"*) sleep 1 ;; *) break ;; esac
-    done
-    printf '%s\n' "$R" > "$D/rev-$tn.use"
-    for _ in $(seq 30); do
-        ask tool_verdict "$vargs"
-        case $R in *"not bound yet"*) sleep 1 ;; *) break ;; esac
-    done
-    printf '%s\n' "$R" > "$D/rev-$tn.last"
-    exec cat ;;
-esac
-id=$(printf '%s\n' "$task" | sed -n 's/^\[cntctr from=[^ ]* id=\([0-9a-f]\{8\}\)\]$/\1/p')
-sleep 0.5                                            # real harnesses take seconds to start
-printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"id":"%s","text":"done %s"}}}\n' \
-    "$INIT" "$id" "$id" | "$BIN" >/dev/null
-exec cat
-EOF
-chmod +x "$TMPD/bin/claude"
-ln -s claude "$TMPD/bin/codex"
-ln -s claude "$TMPD/bin/agy"
-cat > "$TMPD/bin/headroom" <<'EOF'
-#!/bin/sh
-# Fake headroom: headroom wrap <tool> -- <args>
-echo "wrapped:$2"
-tool=$2; shift 2; [ "$1" = -- ] && shift
-exec "$tool" "$@"
-EOF
-chmod +x "$TMPD/bin/headroom"
-
+install_fake_agents
 L=$(newpane lead)
 gather=$(txt "$(call "$L" gather '{"tasks":[{"kind":"spawn","harness":"claude","name":"wg","task":"gather spawn"}],"timeout":10}')")
 same "gather spawn completes" "$(printf '%s' "$gather" | jq -r '.complete')" true
@@ -7898,7 +7905,6 @@ same "tool cannot write through a .git symlink" "$(iserr "$(call "$FG" use '{"to
 RV="$(realpath /tmp)/cntctr-$(id -u)/review"
 tenv() { t set-environment -g "$1" "$2"; }
 tunset() { t set-environment -gu "$1"; }
-waitfor() { local d=$1; shift; for _ in $(seq 150); do eval "$@" && { ok_; return; }; sleep 0.1; done; bad "$d"; }
 st() { sq "$CNTCTR_DB" "select status from tools where name='$1' and version=${2:-1}"; }
 hasdir() { ls "$RV" 2>/dev/null | grep -qF -- "$1"; }
 haspane() { t list-panes -a -F '#{@cntctr_name}' | grep -qF -- "$1"; }
@@ -7931,9 +7937,13 @@ waitfor "reviewer pane closed" '! haspane -pw-v1'
 
 # a reviewer that asks for a verdict before the review is bound is told to retry
 tenv CNTCTR_TEST_FAST 1
-CNTCTR_TEST_HOLD_BIND=1 call "$FR" tool_define "$(pubdef pf 'echo fast')" >/dev/null
-waitfor "pf approved after retrying" '[ "$(st pf)" = active ]'
+CNTCTR_TEST_BARRIER="$TMPD/pf" CNTCTR_TEST_BARRIER_AT=review-prebind \
+    call "$FR" tool_define "$(pubdef pf 'echo fast')" > "$TMPD/pf.out" & bgp=$!
+waitfor "early verdict returns before the review binds" '[ -s "$TMPD/rev-pf.first" ]'
 same "an early verdict is refused" "$(cat "$TMPD/rev-pf.first")" "review not bound yet; retry in a few seconds"
+: > "$TMPD/pf.go"
+wait "$bgp" || bad "pf publish process failed"
+waitfor "pf approved after retrying" '[ "$(st pf)" = active ]'
 tunset CNTCTR_TEST_FAST
 
 # reject and escalate
@@ -8004,18 +8014,22 @@ check "others see v3" "$(lst "$KR")" "[fleet] rs three"
 
 # bind race: a supersede or revoke while the reviewer spawn is held before binding
 tenv CNTCTR_TEST_VERDICT none
-CNTCTR_TEST_HOLD_BIND=2 call "$FR" tool_define "$(pubdef br 'echo 1')" > "$TMPD/br1.out" & bgp=$!
-waitfor "br v1's reviewer is spawned" 'haspane -br-v1'
+CNTCTR_TEST_BARRIER="$TMPD/br" CNTCTR_TEST_BARRIER_AT=review-prebind \
+    call "$FR" tool_define "$(pubdef br 'echo 1')" > "$TMPD/br1.out" & bgp=$!
+waitfor "br v1's reviewer is spawned before bind" '[ -e "$TMPD/br.ready" ] && haspane -br-v1'
 publish "$FR" br 'echo 2' >/dev/null
-wait $bgp
+: > "$TMPD/br.go"
+wait "$bgp" || bad "br publish process failed"
 same "a supersede during the bind leaves v1 rejected" "$(st br 1)" rejected
 check "the publisher is told" "$(txt "$(cat "$TMPD/br1.out")")" "was superseded or revoked before its review started"
 waitfor "the held review's copy is cleaned up" '! hasdir -br-v1'
 waitfor "the held review's pane is closed" '! haspane -br-v1'
-CNTCTR_TEST_HOLD_BIND=2 call "$FR" tool_define "$(pubdef bq 'echo 1')" > "$TMPD/bq1.out" & bgp=$!
-waitfor "bq v1's reviewer is spawned" 'haspane -bq-v1'
+CNTCTR_TEST_BARRIER="$TMPD/bq" CNTCTR_TEST_BARRIER_AT=review-prebind \
+    call "$FR" tool_define "$(pubdef bq 'echo 1')" > "$TMPD/bq1.out" & bgp=$!
+waitfor "bq v1's reviewer is spawned before bind" '[ -e "$TMPD/bq.ready" ] && haspane -bq-v1'
 sq "$CNTCTR_DB" "update tools set status='revoked', verdict_reason='gone' where name='bq' and version=1"
-wait $bgp
+: > "$TMPD/bq.go"
+wait "$bgp" || bad "bq publish process failed"
 same "a revoke during the bind leaves v1 revoked" "$(st bq 1)" revoked
 waitfor "the revoked review's copy is cleaned up" '! hasdir -bq-v1'
 waitfor "the revoked review's pane is closed" '! haspane -bq-v1'
@@ -8214,10 +8228,12 @@ waitfor "rpo v1's reviewer is bound" 'haspane -rpo-v1'
 call "$KR" tool_revoke '{"name":"rpo","reason":"no"}' >/dev/null
 same "a name with only a pending version can be revoked" "$(st rpo 1)" revoked
 waitfor "its review pane is closed" '! haspane -rpo-v1'
-CNTCTR_TEST_HOLD_BIND=2 call "$FR" tool_define "$(pubdef rpb 'echo 1')" > "$TMPD/rpb.out" & bgp=$!
-waitfor "rpb v1's reviewer is spawned" 'haspane -rpb-v1'
+CNTCTR_TEST_BARRIER="$TMPD/rpb" CNTCTR_TEST_BARRIER_AT=review-prebind \
+    call "$FR" tool_define "$(pubdef rpb 'echo 1')" > "$TMPD/rpb.out" & bgp=$!
+waitfor "rpb v1's reviewer is spawned before bind" '[ -e "$TMPD/rpb.ready" ] && haspane -rpb-v1'
 call "$KR" tool_revoke '{"name":"rpb","reason":"early"}' >/dev/null
-wait $bgp
+: > "$TMPD/rpb.go"
+wait "$bgp" || bad "rpb publish process failed"
 same "a revoke before the bind leaves v1 revoked" "$(st rpb 1)" revoked
 waitfor "the unbound review's copy is cleaned up" '! hasdir -rpb-v1'
 waitfor "the unbound review's pane is closed" '! haspane -rpb-v1'
@@ -8237,7 +8253,6 @@ same "the tools dir is private" "$(stat -f %Lp "$TD" 2>/dev/null || stat -c %a "
 publish "$FR" lcn 'echo 1' >/dev/null
 waitfor "lcn approved" '[ "$(st lcn)" = active ]'
 waitfor "an approval notifies another cntctr" 'grep -qxF "$LC" "$lc1_out"'
-sleep 1
 lc_before_revoke=$(grep -cxF "$LC" "$lc1_out")
 [ "$lc_before_revoke" -ge 1 ] && ok_ || bad "visibility changes send list_changed"
 own=$(session "$KR" 3 "$INIT" "$(revcall lcn)")
@@ -8418,62 +8433,7 @@ expect_screen "urgent post is typed at once" "$QW" "urgent news"
 fi
 
 # ---- 0.3.0 merge ----
-if [ ! -x "$TMPD/bin/claude" ]; then
-    cat > "$TMPD/bin/claude" <<'EOF'
-#!/bin/sh
-for a; do flags="${flags-} ${task-}"; task=$a; done
-[ "$(basename "$0")" = codex ] && unset TMUX_PANE
-printf 'flags:%s\n%s\n' "$flags" "$task"
-case $task in *toolcheck*)
-    D=$(dirname "$CNTCTR_DB")
-    tn=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\1/p')
-    tv=$(printf '%s\n' "$task" | sed -n 's/^Tool: \([a-z0-9_]*\) version \([0-9]*\)$/\2/p')
-    mode=${CNTCTR_TEST_VERDICT-approve}
-    ask() {
-        exec 4>&-
-        f=$(mktemp -u "$D/rv.XXXXXX"); mkfifo "$f"
-        "$BIN" < "$f" > "$f.out" &
-        exec 4> "$f"
-        printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$INIT" "$1" "$2" >&4
-        for _ in $(seq 100); do jq -e 'select(.id == 2)' "$f.out" >/dev/null 2>&1 && break; sleep 0.1; done
-        R=$(jq -r 'select(.id == 2) | .result.content[0].text' "$f.out")
-    }
-    [ -n "${CNTCTR_TEST_FAST-}" ] || sleep 0.5
-    [ "$mode" = none ] && exec cat
-    vargs="{\"name\":\"$tn\",\"version\":$tv,\"verdict\":\"$mode\",\"reason\":\"reviewer says $mode\"}"
-    if [ -n "${CNTCTR_TEST_FAST-}" ]; then
-        ask tool_verdict "$vargs"; printf '%s\n' "$R" > "$D/rev-$tn.first"
-    fi
-    for _ in $(seq 30); do
-        ask use "{\"tool\":\"$tn\",\"args\":{}}"
-        case $R in *"not bound yet"*) sleep 1 ;; *) break ;; esac
-    done
-    printf '%s\n' "$R" > "$D/rev-$tn.use"
-    for _ in $(seq 30); do
-        ask tool_verdict "$vargs"
-        case $R in *"not bound yet"*) sleep 1 ;; *) break ;; esac
-    done
-    printf '%s\n' "$R" > "$D/rev-$tn.last"
-    exec cat ;;
-esac
-id=$(printf '%s\n' "$task" | sed -n 's/^\[cntctr from=[^ ]* id=\([0-9a-f]\{8\}\)\]$/\1/p')
-sleep 0.5
-printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"id":"%s","text":"done %s"}}}\n' \
-    "$INIT" "$id" "$id" | "$BIN" >/dev/null
-exec cat
-EOF
-    chmod +x "$TMPD/bin/claude"
-    ln -s claude "$TMPD/bin/codex"
-    ln -s claude "$TMPD/bin/agy"
-    cat > "$TMPD/bin/headroom" <<'EOF'
-#!/bin/sh
-echo "wrapped:$2"
-tool=$2; shift 2; [ "$1" = -- ] && shift
-exec "$tool" "$@"
-EOF
-    chmod +x "$TMPD/bin/headroom"
-fi
-
+if [ "${ONLY:-}" = m3 ]; then install_fake_agents; fi
 type tenv >/dev/null 2>&1 || tenv() { t set-environment -g "$1" "$2"; }
 type tunset >/dev/null 2>&1 || tunset() { t set-environment -gu "$1"; }
 txt() { printf '%s' "$1" | jq -r '(.result.content[0].text // "")'; }
@@ -8883,20 +8843,21 @@ same "T32 instruction line lies between matching fences" "$fenced32" "yes"
 # T33: list_changed arrives on draft define, publish, and expiry
 M3_P33=$(m3_newpane m3_p33)
 daemon_start "$M3_P33"
-sleep 0.2
+daemon_hello
+waitfor "T33 listener answers list" 'jq -e "select(.id == 2)" "$DOUT" >/dev/null'
 call "$M3_P33" tool_define '{"name":"m3_t33_d","description":"d","input_schema":{"type":"object"},"interpreter":"sh","script":"true"}' >/dev/null
-sleep 0.3
+waitfor "T33 draft notification arrives" 'grep -Fq "notifications/tools/list_changed" "$DOUT"'
 lc_draft=$(grep -c 'notifications/tools/list_changed' "$DOUT" 2>/dev/null || true)
 [ "${lc_draft:-0}" -ge 1 ] && ok_ || bad "T33a draft define sends list_changed"
 tenv CNTCTR_TEST_VERDICT none
 call "$M3_P33" tool_define '{"name":"m3_t33_p","description":"p","input_schema":{"type":"object"},"interpreter":"sh","script":"true","publish":true}' >/dev/null
 tunset CNTCTR_TEST_VERDICT
-sleep 0.3
+waitfor "T33 pub notification arrives" '[ "$(grep -c "notifications/tools/list_changed" "$DOUT")" -gt "$lc_draft" ]'
 lc_pub=$(grep -c 'notifications/tools/list_changed' "$DOUT" 2>/dev/null || true)
 [ "${lc_pub:-0}" -gt "${lc_draft:-0}" ] && ok_ || bad "T33b publish sends list_changed"
 sq "$CNTCTR_DB" "INSERT INTO tools(project,name,version,status,author,description,input_schema,interpreter,script,deadline) VALUES ('$M3_DIR','m3_t33_exp',1,'pending','fc','exp','{\"type\":\"object\"}','sh','true',strftime('%s','now') - 100)"
 (cd "$M3_DIR" && "$BIN" tools list >/dev/null 2>&1)
-sleep 0.3
+waitfor "T33 exp notification arrives" '[ "$(grep -c "notifications/tools/list_changed" "$DOUT")" -gt "$lc_pub" ]'
 lc_exp=$(grep -c 'notifications/tools/list_changed' "$DOUT" 2>/dev/null || true)
 [ "${lc_exp:-0}" -gt "${lc_pub:-0}" ] && ok_ || bad "T33c expiry sends list_changed"
 daemon_stop
@@ -8943,9 +8904,10 @@ chmod 0755 "$DIR755"
 mkdir -m 0755 "$DIR755/cntctr-$(id -u)"
 M3_P37B=$(m3_newpane m3_p37b)
 TMPDIR="$DIR755" daemon_start "$M3_P37B"
-sleep 0.2
+daemon_hello
+waitfor "T37b listener answers list" 'jq -e "select(.id == 2)" "$DOUT" >/dev/null'
 TMPDIR="$DIR755" call "$M3_P37B" tool_define '{"name":"m3_t37b","description":"notify through repaired directory","input_schema":{"type":"object"},"interpreter":"sh","script":"true"}' >/dev/null
-sleep 0.5
+waitfor "T37b listener receives notification" 'grep -Fq "notifications/tools/list_changed" "$DOUT"'
 out37b=$(cat "$DOUT")
 mode37b=$(stat -f '%Lp' "$DIR755/cntctr-$(id -u)" 2>/dev/null || stat -c '%a' "$DIR755/cntctr-$(id -u)")
 TMPDIR="$DIR755" daemon_stop
