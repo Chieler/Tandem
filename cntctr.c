@@ -810,11 +810,15 @@ static const char *PSTATE[] = {"idle", "busy", "permission", "limited", "dead"};
 /* Last 15 lines of `pane` (caller frees), or NULL if the pane is gone. */
 static char *pane_tail(const char *pane) {
     char *screen;
-    if (TMUX(NULL, &screen, "capture-pane", "-p", "-t", pane) != 0) {
+    if (TMUX(NULL, &screen, "capture-pane", "-p", "-J", "-t", pane) != 0) {
         free(screen);
         return NULL;
     }
-    char *tail = screen + strlen(screen);   /* run() already dropped trailing blank lines */
+    char *tail = screen + strlen(screen);
+    /* -J joins wraps but preserves spaces, including on trailing blank rows. */
+    while (tail > screen && (tail[-1] == ' ' || tail[-1] == '\n'))
+        tail--;
+    *tail = '\0';
     for (int lines = 0; tail > screen; tail--)
         if (tail[-1] == '\n' && ++lines == 15) break;
     memmove(screen, tail, strlen(tail) + 1);

@@ -2100,6 +2100,7 @@ stopped() { sqx "$CNTCTR_DB" "SELECT count(*) FROM posts WHERE text LIKE '%stopp
 
 u5p5_run() {
     local PAR OTH W AW NP OLD NEW out T id ans reason
+    local width worker next_mail row footer='Gemini 3.8 Flash · high · 1 task(s) · /tasks'
     PAR=$(newpane u5_par1); OTH=$(newpane u5_oth1)
 
     # U18: a spawned worker with an open, unanswered task is held once; then it passes and the parent is told once
@@ -2177,19 +2178,42 @@ u5p5_run() {
     emptyans "$ans" && ok_ || bad "T6 Stop after late reminder passes" "  got: $ans"
     same "T6 parent told once worker stops after late reminder" "$(stopped "$T")" 1
 
-    AW=$(hk_agent agy u5_wbg2); t set -p -t "$AW" @cntctr_parent "$PAR"
-    t send-keys -t "$AW" -l "? for shortcuts     Gemini 4 Neon * high * 1 task(s) * /tasks"
-    t send-keys -t "$AW" Enter
-    expect_screen "T6 bg task status line visible" "$AW" "1 task(s)"
-    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg2","text":"run tests in background"}')")
-    T=${out#sent id=}; id=$(mailid "$T")
-    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
-    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"terminationReason":"NO_TOOL_CALL"}')
-    emptyans "$ans" && ok_ || bad "T6 agy Stop with 1 task(s) on screen does not hold" "  got: $ans"
-    same "T6 screen 1 task(s) does not tell parent on first Stop" "$(stopped "$T")" 0
-    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"terminationReason":"NO_TOOL_CALL"}')
-    same "T6 screen 1 task(s) does not tell parent on second Stop" "$(stopped "$T")" 0
-    check "T6 list reports agy with 1 task(s) after Stop as busy" "$(txt "$(call "$PAR" list '{}')")" "u5_wbg2 agy $AW alive busy"
+    for width in 40 80; do
+        worker="u5_wbg2_$width"
+        AW=$(hk_agent agy "$worker"); t set -p -t "$AW" @cntctr_parent "$PAR"
+        t resize-window -t "$AW" -x "$width" -y 24
+        t send-keys -t "$AW" -l "$footer"
+        t send-keys -t "$AW" Enter
+        expect_screen "T6 ${width}-column bg task footer visible" "$AW" "$footer"
+        if [ "$width" = 40 ]; then
+            check "T6 narrow footer splits /tasks in the raw capture" "$(t capture-pane -p -t "$AW")" $'/t\nasks'
+        else
+            check "T6 wide footer fits on one row" "$(t capture-pane -p -t "$AW")" "$footer"
+            # The terminal echo and cat each print eight space-only rows.
+            for row in {1..8}; do
+                t send-keys -t "$AW" -l '    ' \; send-keys -t "$AW" Enter
+            done
+            waitfor "T6 wide footer has 16 trailing padded rows" \
+                '[ "$(screen "$AW" | grep -c "^    $")" -eq 16 ]'
+        fi
+
+        out=$(txt "$(call "$PAR" send "$(jq -nc --arg to "$worker" '{to:$to,text:"run tests in background"}')")")
+        T=${out#sent id=}; id=$(mailid "$T")
+        ans=$(a_pre "$AW" 0 "$(pointer "$id")")
+        check "T6 ${width}-column first mail attaches task body" "$(ctx_a "$ans")" "run tests in background"
+        ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"terminationReason":"NO_TOOL_CALL"}')
+        emptyans "$ans" && ok_ || bad "T6 ${width}-column first Stop passes" "  got: $ans"
+        same "T6 ${width}-column first Stop does not tell parent" "$(stopped "$T")" 0
+        ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"terminationReason":"NO_TOOL_CALL"}')
+        emptyans "$ans" && ok_ || bad "T6 ${width}-column second Stop passes" "  got: $ans"
+        same "T6 ${width}-column second Stop does not tell parent" "$(stopped "$T")" 0
+        check "T6 ${width}-column list reports agy busy" "$(txt "$(call "$PAR" list '{}')")" "$worker agy $AW alive busy"
+
+        out=$(txt "$(call "$PAR" send "$(jq -nc --arg to "$worker" '{to:$to,text:"follow-up task"}')")")
+        next_mail=$(mailid "${out#sent id=}")
+        same "T6 ${width}-column second mail stays pending without a wake" "$(mstate "$next_mail")" "pending/0/0"
+        refute "T6 ${width}-column second mail pointer is not typed" "$(screen "$AW")" "[cntctr mail id=$next_mail]"
+    done
 
     AW=$(hk_agent agy u5_wbg3); t set -p -t "$AW" @cntctr_parent "$PAR"
     out=$(txt "$(call "$PAR" send '{"to":"u5_wbg3","text":"fix and test"}')")
