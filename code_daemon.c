@@ -4,6 +4,7 @@
 #include "code_daemon.h"
 #include "code_js.h"
 #include "code_mcp.h"
+#include "fleet.h"
 #include "kb.h"
 
 #include <ctype.h>
@@ -54,12 +55,6 @@ static char *dfmt(const char *f, ...) {
     if (vasprintf(&s, f, ap) < 0) abort();
     va_end(ap);
     return s;
-}
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
 static void sleep_ms(int ms) {
@@ -864,7 +859,7 @@ struct io_budget {
 
 static struct io_budget make_budget(int timeout_ms, code_cancelled_fn is_cancelled, void *ctx, size_t max_line) {
     struct io_budget b;
-    b.deadline_ms = timeout_ms > 0 ? now_ms() + (long long)timeout_ms : 0;
+    b.deadline_ms = timeout_ms > 0 ? fleet_now_ms() + (long long)timeout_ms : 0;
     b.is_cancelled = is_cancelled;
     b.ctx = ctx;
     b.max_line = max_line;
@@ -874,7 +869,7 @@ static struct io_budget make_budget(int timeout_ms, code_cancelled_fn is_cancell
 static struct io_budget cap_budget_ms(const struct io_budget *base, int cap_ms) {
     struct io_budget b = *base;
     if (cap_ms > 0) {
-        long long d = now_ms() + (long long)cap_ms;
+        long long d = fleet_now_ms() + (long long)cap_ms;
         if (b.deadline_ms == 0 || d < b.deadline_ms) b.deadline_ms = d;
     }
     return b;
@@ -888,7 +883,7 @@ static int budget_slice(const struct io_budget *b, int max_slice_ms, char **err,
     }
     int slice = max_slice_ms > 0 ? max_slice_ms : 200;
     if (b && b->deadline_ms > 0) {
-        long long left = b->deadline_ms - now_ms();
+        long long left = b->deadline_ms - fleet_now_ms();
         if (left <= 0) {
             if (err) *err = dfmt("timed out %s", what ? what : "waiting for code daemon");
             return -3;
@@ -1150,45 +1145,6 @@ static char **build_scrubbed_envp(int pass_lock_fd3) {
     return envp;
 }
 
-static void free_strv(char **v) {
-    if (!v) return;
-    for (size_t i = 0; v[i]; i++) free(v[i]);
-    free(v);
-}
-
-static int compute_max_fd(void) {
-    int maxfd = getdtablesize();
-    long sc_max = sysconf(_SC_OPEN_MAX);
-    if (sc_max > maxfd && sc_max < INT_MAX) maxfd = (int)sc_max;
-    struct rlimit nofile;
-    if (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY &&
-        nofile.rlim_cur > (rlim_t)maxfd && nofile.rlim_cur < (rlim_t)INT_MAX) {
-        maxfd = (int)nofile.rlim_cur;
-    }
-    /* Also scan currently open fds before fork() so any fd opened before a soft RLIMIT_NOFILE
-     * reduction is always covered by the child's close loop. */
-#ifdef __APPLE__
-    const char *fddir = "/dev/fd";
-#else
-    const char *fddir = "/proc/self/fd";
-#endif
-    DIR *dp = opendir(fddir);
-    if (dp) {
-        struct dirent *de;
-        while ((de = readdir(dp)) != NULL) {
-            if (!isdigit((unsigned char)de->d_name[0])) continue;
-            char *end = NULL;
-            long v = strtol(de->d_name, &end, 10);
-            if (end && !*end && v >= 0 && v < INT_MAX - 64 && (int)v + 64 > maxfd) {
-                maxfd = (int)v + 64;
-            }
-        }
-        closedir(dp);
-    }
-    if (maxfd < 256) maxfd = 256;
-    return maxfd;
-}
-
 /* Takes ownership of *lfd_ptr on success (closes parent dup without flock(LOCK_UN) so grandchild holds
  * the startup lock reservation across bind()+listen()). On failure, unlocks and closes *lfd_ptr. */
 static int spawn_code_daemon(const char *sock_path, const char *canon_db, int *lfd_ptr, char **err) {
@@ -1205,7 +1161,7 @@ static int spawn_code_daemon(const char *sock_path, const char *canon_db, int *l
     /* Build argv, scrubbed envp, and maxfd strictly BEFORE fork(). */
     char *argv[5] = { g_exe_path, "_code-daemon", (char *)sock_path, (char *)canon_db, NULL };
     char **envp = build_scrubbed_envp(1);
-    int maxfd = compute_max_fd();
+    int maxfd = code_compute_max_fd();
 
     if (g_fork_mu) pthread_mutex_lock(g_fork_mu);
     pid_t p1 = fork();
@@ -1246,7 +1202,7 @@ static int spawn_code_daemon(const char *sock_path, const char *canon_db, int *l
         _exit(127);
     }
     if (g_fork_mu) pthread_mutex_unlock(g_fork_mu);
-    free_strv(envp);
+    code_free_strv(envp);
 
     if (p1 < 0) {
         if (err) *err = dfmt("cannot fork code daemon: %s", strerror(fork_err));
@@ -1386,7 +1342,7 @@ static int daemon_write_json(int fd, pthread_mutex_t *write_mu, json_object *obj
 static json_object *build_status_resp(struct daemon_state *d, json_object *id_obj) {
     long long rss = daemon_rss_bytes();
     int daemon_rss_mb = (int)((rss + (512 * 1024)) / (1024 * 1024));
-    long long up_sec = (now_ms() - d->start_mono_ms) / 1000LL;
+    long long up_sec = (fleet_now_ms() - d->start_mono_ms) / 1000LL;
     if (up_sec < 0) up_sec = 0;
 
     long pool_mb = 0;
@@ -1489,7 +1445,7 @@ static void handle_test_hold(struct daemon_state *d, int fd, pthread_mutex_t *wr
         }
     }
 
-    long long deadline = now_ms() + hold_ms;
+    long long deadline = fleet_now_ms() + hold_ms;
     int cancelled = 0;
     char reason[128] = "";
     int client_gone = 0;
@@ -1503,7 +1459,7 @@ static void handle_test_hold(struct daemon_state *d, int fd, pthread_mutex_t *wr
         pthread_mutex_unlock(&d->mu);
         if (cancelled) break;
 
-        long long left = deadline - now_ms();
+        long long left = deadline - fleet_now_ms();
         if (left <= 0) break;
 
         struct pollfd pf[2] = {
@@ -1561,7 +1517,7 @@ static void handle_test_hold(struct daemon_state *d, int fd, pthread_mutex_t *wr
         pp = &(*pp)->next;
     }
     d->active_runs--;
-    d->last_activity_ms = now_ms();
+    d->last_activity_ms = fleet_now_ms();
     daemon_wake(d);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
@@ -2584,7 +2540,7 @@ static void handle_rpc_run(struct daemon_state *d, int fd, struct line_reader *l
         pp = &(*pp)->next;
     }
     d->active_runs--;
-    d->last_activity_ms = now_ms();
+    d->last_activity_ms = fleet_now_ms();
     daemon_wake(d);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
@@ -2742,7 +2698,7 @@ static void *daemon_conn_thread(void *arg) {
             if (!d->draining) {
                 d->draining = 1;
                 d->drain_is_upgrade = is_stop ? 0 : 1;
-                d->drain_deadline_ms = now_ms() + (long long)d->drain_grace_sec * 1000LL;
+                d->drain_deadline_ms = fleet_now_ms() + (long long)d->drain_grace_sec * 1000LL;
             }
             d->pending_drains++;
             pthread_mutex_unlock(&d->mu);
@@ -2791,7 +2747,7 @@ static void *daemon_conn_thread(void *arg) {
             break;
         }
         d->active_work++;
-        d->last_activity_ms = now_ms();
+        d->last_activity_ms = fleet_now_ms();
         pthread_mutex_unlock(&d->mu);
         did_work = 1;
 
@@ -2861,7 +2817,7 @@ static void *daemon_conn_thread(void *arg) {
 
         pthread_mutex_lock(&d->mu);
         d->active_work--;
-        d->last_activity_ms = now_ms();
+        d->last_activity_ms = fleet_now_ms();
         daemon_wake(d);
         pthread_cond_broadcast(&d->cv);
         pthread_mutex_unlock(&d->mu);
@@ -2885,7 +2841,7 @@ static void *daemon_conn_thread(void *arg) {
         }
         wpp = &(*wpp)->next;
     }
-    if (did_work) d->last_activity_ms = now_ms();
+    if (did_work) d->last_activity_ms = fleet_now_ms();
     /* Wake main loop BEFORE final counted departure so d cannot be destroyed during daemon_wake. */
     daemon_wake(d);
     d->active_conns--;
@@ -2952,7 +2908,7 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
     d.wake_pipe[0] = d.wake_pipe[1] = -1;
     snprintf(d.db_path, sizeof d.db_path, "%s", db_path);
     snprintf(d.version, sizeof d.version, "%s", daemon_version_str());
-    d.start_mono_ms = now_ms();
+    d.start_mono_ms = fleet_now_ms();
     d.last_activity_ms = d.start_mono_ms;
     d.line_cap = code_line_cap();
 
@@ -3043,9 +2999,9 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
                 close(rfd);
                 (void)rename(tpath, rpath);
             }
-            long long bdl = now_ms() + 5000LL;
+            long long bdl = fleet_now_ms() + 5000LL;
             struct stat gst;
-            while (stat(gpath, &gst) != 0 && now_ms() < bdl) sleep_ms(15);
+            while (stat(gpath, &gst) != 0 && fleet_now_ms() < bdl) sleep_ms(15);
         }
     }
 #endif
@@ -3110,7 +3066,7 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
             if (!d.draining) {
                 d.draining = 1;
                 d.drain_is_upgrade = 0;
-                d.drain_deadline_ms = now_ms() + (long long)d.drain_grace_sec * 1000LL;
+                d.drain_deadline_ms = fleet_now_ms() + (long long)d.drain_grace_sec * 1000LL;
             }
             pthread_mutex_unlock(&d.mu);
         }
@@ -3131,14 +3087,14 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
 
         pthread_mutex_lock(&d.mu);
         if (d.live_servers > 0 && live_srvs == 0) {
-            d.last_activity_ms = now_ms();
+            d.last_activity_ms = fleet_now_ms();
         }
         d.live_servers = live_srvs;
         if (d.draining) {
             if (d.active_runs == 0 && d.pending_drains == 0) {
                 should_exit = 1;
             } else if (d.active_runs > 0) {
-                long long now = now_ms();
+                long long now = fleet_now_ms();
                 if (!d.drain_cancelled_sent && now >= d.drain_deadline_ms) {
                     d.drain_cancelled_sent = 1;
                     for (struct active_run *r = d.runs; r; r = r->next) {
@@ -3165,7 +3121,7 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
         } else {
             /* Idle exit depends only on active runs, active work RPCs, and live servers (not status/idle conns). */
             if (d.active_runs == 0 && d.active_work == 0 && d.live_servers == 0) {
-                long long left = (d.last_activity_ms + (long long)d.daemon_idle_sec * 1000LL) - now_ms();
+                long long left = (d.last_activity_ms + (long long)d.daemon_idle_sec * 1000LL) - fleet_now_ms();
                 if (left <= 0) {
                     d.draining = 1;
                     d.drain_is_upgrade = 0;
@@ -3291,9 +3247,9 @@ int code_daemon_main(const char *sock_path, const char *db_path) {
         close(lfd);
     }
 
-    long long join_deadline = now_ms() + 2000LL;
+    long long join_deadline = fleet_now_ms() + 2000LL;
     pthread_mutex_lock(&d.mu);
-    while (d.active_conns > 0 && now_ms() < join_deadline) {
+    while (d.active_conns > 0 && fleet_now_ms() < join_deadline) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 20000000L;
@@ -3686,7 +3642,7 @@ static void client_rev_reply_cb(void *rctx, json_object *resp) {
         pthread_mutex_unlock(&c->mu);
         if (!closed && wfd >= 0) {
             struct io_budget wb;
-            wb.deadline_ms = now_ms() + 5000LL;
+            wb.deadline_ms = fleet_now_ms() + 5000LL;
             if (c->deadline_ms > 0 && c->deadline_ms < wb.deadline_ms) wb.deadline_ms = c->deadline_ms;
             wb.is_cancelled = rpc_conn_is_closed_cb;
             wb.ctx = c;

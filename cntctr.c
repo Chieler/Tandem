@@ -83,15 +83,6 @@ static _Thread_local int fleet_depth;   /* fleet tools running above this call; 
 static _Thread_local long long fleet_deadline;   /* deadline of the outermost running tool; nested runs get no more */
 static pthread_mutex_t fork_mu = PTHREAD_MUTEX_INITIALIZER;   /* held from pipe() to fork() */
 
-static char *fmt(const char *f, ...) {
-    va_list ap;
-    char *s;
-    va_start(ap, f);
-    if (vasprintf(&s, f, ap) < 0) abort();
-    va_end(ap);
-    return s;
-}
-
 /* What kb queries match a mail's pane by: its tmux socket and pane id. Empty (no match) when either is unknown. */
 static char *pane_key(const char *socket, const char *pane) {
     return socket && *socket && pane && *pane ? fmt("%s\n%s", socket, pane) : strdup("");
@@ -1224,14 +1215,27 @@ static int deliver_buffer_locked(const char *buf, const char *id, const char *ag
         char *scope = sopt_get(opt);
         snprintf(opt, sizeof opt, "@cntctr_sender_%s", id);
         char *name = sopt_get(opt);
+        snprintf(opt, sizeof opt, "@cntctr_to_%s", id);
+        char *from_pane = sopt_get(opt);
         char *env = fmt("[cntctr reply from=%s id=%s]\n%s", agent, id, text);
+        char saved_name[sizeof caller_name], saved_pane[sizeof caller_pane];
+        memcpy(saved_name, caller_name, sizeof saved_name);
+        memcpy(saved_pane, caller_pane, sizeof saved_pane);
+        snprintf(caller_name, sizeof caller_name, "%s", agent ? agent : "");
+        snprintf(caller_pane, sizeof caller_pane, "%s", from_pane ? from_pane : "");
         rc = deliver(pane, name ? name : "?", scope, id, env);
+        memcpy(caller_name, saved_name, sizeof caller_name);
+        memcpy(caller_pane, saved_pane, sizeof caller_pane);
         if (rc >= 0) {
             notify_reply(agent, pane);
             free(TMUXE(NULL, "delete-buffer", "-b", buf));
             untrack(id);
         }
-        free(env), free(pane), free(scope), free(name);
+        free(env), free(pane), free(scope), free(name), free(from_pane);
+    } else {
+        char opt[48];
+        snprintf(opt, sizeof opt, "@cntctr_rescue_%s", id);
+        free(TMUXE(NULL, "set", "-su", opt));
     }
     free(text);
     return rc;
@@ -2408,14 +2412,14 @@ static int tool_forget(json_object *a, char **res) {
 static const char LIBRARIAN[] =
     "You are the cntctr librarian for project %s. Use the tools of the cntctr MCP server.\n"
     "1. Call recall layer=history scope=project after=\"%s\" limit=200. Process entries oldest first. "
-    "Use the last entry ID as after for the next page. Repeat until recall says no entries. "
     "Call recall with no arguments for the knowledge index.\n"
-    "2. For each durable fact or procedure in that history, write an insight or skill with note, with refs set to the source ids.\n"
+    "2. For each page of history, write an insight or skill with note for every durable fact or procedure (refs set to the source ids), "
+    "then call distill through=<last history entry ID on that page> to save progress after each page before fetching the next page "
+    "with after=<that ID>. Repeat until recall says no entries.\n"
     "3. Consolidate duplicate or contradicting entries: write one entry with note supersedes=[their ids]. "
     "Entries that are not specific to this project go in scope=global.\n"
     "4. Call forget on entries whose code pointers (file:symbol) no longer exist; check them with Serena if you have it.\n"
-    "5. Call distill through=<last history entry ID you processed> to save progress after your notes are written. "
-    "Skip this if you processed no entries. Reply with a short summary of what you changed.";
+    "5. Skip distill through=... if you processed no entries. Reply with a short summary of what you changed.";
 
 static int tool_distill(json_object *a, char **res) {
     struct project p __attribute__((cleanup(free_project))) = {0};
@@ -2787,12 +2791,10 @@ static int tool_board(json_object *a, char **res) {
         return fail(res, fmt("cannot read board snapshot"));
     }
     char *key = pane_key(self_socket, caller_pane);
-    char *out = kb_board(db, p.key, caller_name, key, self_socket, server_start, limit);
-    int requested = limit;
-    while (!explicit_limit && limit > 0 && strlen(out) > BOARD_DEFAULT_BYTES) {
-        free(out);
-        out = kb_board(db, p.key, caller_name, key, self_socket, server_start, --limit);
-    }
+    int requested = limit, kept = 0, trimmed = 0;
+    char *out = kb_board(db, p.key, caller_name, key, self_socket, server_start,
+                         limit, explicit_limit ? 0 : BOARD_DEFAULT_BYTES, &kept, &trimmed);
+    if (trimmed) limit = kept;
     long long after = seen_of(caller_name), newest = 0;
     int unseen = 0;
     free(kb_unread(db, p.key, caller_name, key, self_socket, server_start, after, &newest, &unseen));
@@ -2825,7 +2827,7 @@ static int tool_board(json_object *a, char **res) {
         out = more;
     }
     sqlite3_close(db);
-    if (limit < requested) {
+    if (trimmed) {
         char *more = fmt("%s%s[more: older rows trimmed to fit 12 KiB; board mode=mail lists mail IDs, board id=N reads one, board limit=%d shows full posts]",
                          out, *out ? "\n" : "", requested);
         free(out);
@@ -4070,6 +4072,7 @@ static int retry_rescued_replies(void) {
         if (agent) *agent++ = '\0';
         if (agent && deliver_buffer(buf, id, agent, 0) < 0) pending = 1;
         else {
+            if (buf && !agent) free(TMUXE(NULL, "set", "-su", opt));
             char *hint = fmt("%s/%s", dir, entry->d_name);
             unlink(hint);
             free(hint);
@@ -4673,7 +4676,7 @@ static int record_hook(sqlite3 *db, const char *socket, const char *pane, const 
         "WHEN ?11 AND NOT (?12 AND hook_sessions.last_event='Stop' AND hook_sessions.stop_blocked) THEN hook_sessions.turn+1 "
         "ELSE hook_sessions.turn END,"
         "server_start=CASE WHEN ?13>0 OR " FRESH " THEN ?13 ELSE hook_sessions.server_start END,"   /* a new session does not keep the start time of an earlier server */
-        "stop_blocked=CASE WHEN " FRESH " OR ?11 OR (?8 AND ?12) THEN 0 ELSE hook_sessions.stop_blocked END,"
+        "stop_blocked=CASE WHEN ?10 THEN 1 WHEN " FRESH " OR ?11 OR (?8 AND ?12) THEN 0 ELSE hook_sessions.stop_blocked END,"
         "harness=excluded.harness,session_id=excluded.session_id,harness_pid=excluded.harness_pid,last_event=excluded.last_event,at=excluded.at"
         " WHERE ?8=0 OR (hook_sessions.generation=?14 AND hook_sessions.event_seq=?15 AND NOT " FRESH ")"
         " RETURNING generation,event_seq,turn,server_start,stop_blocked";
@@ -4695,7 +4698,7 @@ static int record_hook(sqlite3 *db, const char *socket, const char *pane, const 
     sqlite3_bind_int(st, 7, turn_start(harness, event));
     sqlite3_bind_int(st, 8, !strcmp(event->kind, "Stop"));
     sqlite3_bind_int(st, 9, !strcmp(event->kind, "SessionStart"));
-    sqlite3_bind_int(st, 10, 0);
+    sqlite3_bind_int(st, 10, event->bg_tasks);
     sqlite3_bind_int(st, 11, turn_start(harness, event));
     sqlite3_bind_int(st, 12, !strcmp(harness, "agy"));
     sqlite3_bind_int64(st, 13, server_start);
@@ -5158,6 +5161,26 @@ static int stop_normal(const char *harness, const struct hook_event *event) {
     return strcmp(harness, "agy") != 0 || !strcmp(event->reason, "NO_TOOL_CALL");
 }
 
+/* Match agy's status-line background task marker ("[1-9][0-9]* task(s)", case-insensitive) without needing main()'s regexes. */
+static int has_bg_tasks_text(const char *s) {
+    if (!s) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '1' || *p > '9') continue;
+        if (p > s && isdigit((unsigned char)p[-1])) continue;
+        const char *q = p + 1;
+        while (isdigit((unsigned char)*q)) q++;
+        if (strncasecmp(q, " task(s)", 8) == 0) return 1;
+    }
+    return 0;
+}
+
+static int pane_has_bg_tasks(const char *pane) {
+    char *tail = pane_tail(pane);
+    int hit = has_bg_tasks_text(tail);
+    free(tail);
+    return hit;
+}
+
 /* ---- the Stop gate (H5): what tmux knows about this agent, read in one invocation ---- */
 
 struct gate {
@@ -5292,7 +5315,7 @@ static char *task_reminder(sqlite3 *db, const struct gate *g, const char *socket
 
 /* The Stop passed for a worker that still has an unanswered task: tell its parent, once per task. */
 static void tell_parent(sqlite3 *db, const struct gate *g, const char *socket, const char *pane,
-                        const struct recorded_hook *record, const char *reason) {
+                        const struct recorded_hook *record, const char *reason, int require_reminded) {
     if (!*g->parent || !*g->parent_name) return;
     struct project mine __attribute__((cleanup(free_project))) = {0};
     struct project theirs __attribute__((cleanup(free_project))) = {0};
@@ -5301,6 +5324,7 @@ static void tell_parent(sqlite3 *db, const struct gate *g, const char *socket, c
     if (!begin_hook_event(db, socket, pane, record)) return;
     int told = 0;
     for (int i = 0; i < g->ntasks; i++) {
+        if (require_reminded && !task_gate_flag(db, g->task[i].id, "reminded")) continue;
         if (!task_gate_set(db, g->task[i].id, "away")) continue;
         char *text = fmt("%s stopped without a reply to task %s (%s)", g->name, g->task[i].id, reason);
         char *body = fmt("for %s (notice):\n%s", g->parent_name, text);
@@ -5329,6 +5353,24 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
         for (int i = 0; i < g.ntasks; i++)
             if (!task_gate_flag(db, g.task[i].id, "answered")) g.task[keep++] = g.task[i];
         g.ntasks = keep;
+    }
+    int bg_tasks = event->bg_tasks;
+    if (!bg_tasks && normal && !strcmp(harness, "agy") && pane_has_bg_tasks(pane)) bg_tasks = 1;
+    if (normal && bg_tasks) {
+        if (!record->stop_blocked && begin_hook_event(db, socket, pane, record)) {
+            st = NULL;
+            int busy_ok = sqlite3_prepare_v2(db, "UPDATE hook_sessions SET stop_blocked=1 WHERE socket=?1 AND pane=?2",
+                                             -1, &st, NULL) == SQLITE_OK;
+            if (busy_ok) {
+                sqlite3_bind_text(st, 1, socket, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 2, pane, -1, SQLITE_TRANSIENT);
+                busy_ok = sqlite3_step(st) == SQLITE_DONE;
+            }
+            sqlite3_finalize(st);
+            if (busy_ok) hook_commit(db, 1);
+            else sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        }
+        return NULL;
     }
     json_object *answer = NULL;
     int begun = 0;   /* the gate ran: a reminder was given or already had been */
@@ -5371,7 +5413,8 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
         /* a normal Stop whose gate could not run (database busy) is neutral: no reminder was given, so no "after one reminder" notice */
         /* an agy end that is none of these (a reason this code does not know) gave no reminder and tells the parent nothing */
         const char *r = event->reason;
-        tell_parent(db, &g, socket, pane, record, !strcmp(r, "ERROR") || !strcmp(r, "USER_CANCELED") ? r : "no reply after one reminder");
+        int immediate = !strcmp(r, "ERROR") || !strcmp(r, "USER_CANCELED");
+        tell_parent(db, &g, socket, pane, record, immediate ? r : "no reply after one reminder", !immediate);
     }
     if (!answer) {   /* mail still waits (after an error, or past the first Stop): the agent's own server wakes it */
         st = NULL;
@@ -5728,10 +5771,6 @@ static int cli_admin_guard(int destructive_prompt, const char *summary) {
 }
 
 /* ---- code mode admin: helpers shared by the MCP tools and the CLI ---- */
-
-static const char *code_class_name(enum code_class c) {
-    return c == CODE_READ ? "read" : c == CODE_WRITE ? "write" : "destructive";
-}
 
 static int code_cancel_cb(void *ctx) { (void)ctx; return cancelled(); }
 

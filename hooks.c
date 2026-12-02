@@ -38,7 +38,11 @@ int hook_parse(const char *harness, const char *event, json_object *input, struc
     out->prompt = string_field(input, claude ? "prompt" : "lastUserInput");
     out->reason = agy ? string_field(input, "terminationReason") : "";
     out->loop = claude ? int_field(input, "stop_hook_active") != 0 :
-        (!strcmp(event, "PreInvocation") ? int_field(input, "invocationNum") > 0 : int_field(input, "executionNum") > 0);
+        (!strcmp(event, "PreInvocation") ? int_field(input, "invocationNum") > 0 :
+         int_field(input, "executionNum") > 0 || int_field(input, "continuationActive") != 0);
+    json_object *fi = NULL;
+    out->bg_tasks = agy && !strcmp(event, "Stop") &&
+                    json_object_object_get_ex(input, "fullyIdle", &fi) && !json_object_get_boolean(fi);
     return *out->session != 0;
 }
 json_object *hook_answer(const char *harness, const char *event, enum hook_answer_kind kind, const char *text) {

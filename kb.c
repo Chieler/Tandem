@@ -553,17 +553,57 @@ char *kb_tool_projects(sqlite3 *db) {
     return lines(prep(db, "SELECT DISTINCT project FROM tools WHERE project <> 'global'"));
 }
 
-char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane, const char *socket, long long server_start, int limit) {
+char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane, const char *socket,
+               long long server_start, int limit, size_t max_bytes, int *kept_out, int *trimmed_out) {
     sqlite3_stmt *st = prep(db,
-        "SELECT line FROM (SELECT rowid, datetime(at, 'unixepoch') || ' ' || sender || ': ' || text AS line FROM posts"
-        " WHERE scope = ?1 AND NOT EXISTS (SELECT 1 FROM mail WHERE mail.post = posts.rowid AND NOT " KB_MAIL_FOR("mail", "?3", "?1", "?6", "?4", "?5") ") ORDER BY rowid DESC LIMIT ?2) ORDER BY rowid");
+        "SELECT datetime(at, 'unixepoch') || ' ' || sender || ': ' || text AS line FROM posts"
+        " WHERE scope = ?1 AND NOT EXISTS (SELECT 1 FROM mail WHERE mail.post = posts.rowid AND NOT "
+        KB_MAIL_FOR("mail", "?3", "?1", "?6", "?4", "?5") ") ORDER BY rowid DESC LIMIT ?2");
     sqlite3_bind_text(st, 1, scope, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, limit);
     sqlite3_bind_text(st, 3, me, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 4, pane, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, 5, server_start);
     sqlite3_bind_text(st, 6, socket, -1, SQLITE_TRANSIENT);
-    return lines(st);
+    size_t cap = limit > 0 ? (size_t)limit : 1, kept = 0, total = 0;
+    char **rows = malloc(cap * sizeof *rows);
+    size_t *lens = malloc(cap * sizeof *lens);
+    if (!rows || !lens) abort();
+    int trimmed = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *s = col(st, 0);
+        size_t n = strlen(s), add = n + (kept ? 1 : 0);
+        if (max_bytes && total + add > max_bytes) {
+            trimmed = 1;
+            break;
+        }
+        if (kept == cap) {
+            cap *= 2;
+            rows = realloc(rows, cap * sizeof *rows);
+            lens = realloc(lens, cap * sizeof *lens);
+            if (!rows || !lens) abort();
+        }
+        rows[kept] = strdup(s);
+        if (!rows[kept]) abort();
+        lens[kept] = n;
+        total += add;
+        kept++;
+    }
+    sqlite3_finalize(st);
+    char *out = malloc(total + 1), *w = out;
+    if (!out) abort();
+    for (size_t i = kept; i-- > 0;) {
+        memcpy(w, rows[i], lens[i]);
+        w += lens[i];
+        if (i) *w++ = '\n';
+        free(rows[i]);
+    }
+    *w = '\0';
+    free(rows);
+    free(lens);
+    if (kept_out) *kept_out = (int)kept;
+    if (trimmed_out) *trimmed_out = trimmed;
+    return out;
 }
 
 /* Ids of undelivered mail whose full text is included in the board result. */
@@ -1956,7 +1996,7 @@ static int code_spec_cmp(struct code_pat_spec a, struct code_pat_spec b) {
     return 0;
 }
 
-static const char *code_class_name(enum code_class c) {
+const char *code_class_name(enum code_class c) {
     if (c == CODE_READ) return "read";
     if (c == CODE_WRITE) return "write";
     return "destructive";

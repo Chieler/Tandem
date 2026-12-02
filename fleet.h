@@ -16,6 +16,7 @@ struct fleet_run {
 };
 
 /* 0 ok, 1 tool error (non-zero exit, timeout, cap, no sandbox); *out is malloc'd result or error text */
+char *fmt(const char *f, ...);   /* vasprintf or abort; caller frees */
 long long fleet_now_ms(void);   /* the monotonic clock deadlines use */
 int fleet_run(const struct fleet_run *r, char **out);
 char *fleet_cache_dir(const char *root);   /* ~/.cache/cntctr/tools/<base>-<hash>/, created; caller frees */

@@ -266,6 +266,9 @@ PY
   daemon_send '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}'
   wait "$writer"
   expect_screen "cancelled gather retries delivery after SQLite unlocks" "$sender" "answer rescued after SQLite writer releases"
+  same "rescued reply stores the worker's real sender and pane" \
+    "$(sq "$CNTCTR_DB" "SELECT posts.sender||'|'||mail.from_pane FROM mail JOIN posts ON posts.rowid=mail.post WHERE mail.task='$id' AND mail.pane='$sender'")" \
+    "t5_cancel_worker|$worker"
   buf="cntctr-claimed-$id"
   for i in $(seq 40); do
     t show-buffer -b "$buf" >/dev/null 2>&1 || break
@@ -276,6 +279,21 @@ PY
   else
     bad "successful reply rescue deletes its tmux buffer"
   fi
+  daemon_stop
+  # Stale @cntctr_rescue_<id> left when another process already delivered and deleted the buffer
+  t set -s @cntctr_rescue_deadbeef "cntctr-claimed-deadbeef:t5_cancel_worker"
+  local sock_path rhint
+  sock_path=$(t display -p '#{socket_path}')
+  rhint=$(python3 -c 'import os,sys; d=os.stat(sys.argv[1]); s=os.stat(sys.argv[2]); base=os.path.realpath(os.environ.get("TMPDIR") or "/tmp"); p=f"{base}/cntctr-{os.getuid()}/tools"; os.makedirs(p, mode=0o700, exist_ok=True); print(f"{p}/.rescue-{d.st_dev}-{d.st_ino}-{s.st_dev}-{s.st_ino}-deadbeef")' "$CNTCTR_DB" "$sock_path")
+  : > "$rhint"
+  daemon_start "$sender"
+  daemon_send '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+  for i in $(seq 40); do
+    [ -z "$(t show -sv @cntctr_rescue_deadbeef 2>/dev/null)" ] && break
+    sleep .1
+  done
+  same "stale rescue option is cleared when buffer is already gone" "$(t show -sv @cntctr_rescue_deadbeef 2>/dev/null)" ""
+  rm -f "$rhint"
   daemon_stop
   t kill-pane -t "$sender"
   t kill-pane -t "$worker"
@@ -2119,6 +2137,49 @@ u5p5_run() {
     ans=$(a_stop "$AW" USER_CANCELED)
     emptyans "$ans" && ok_ || bad "U19 a Stop with terminationReason USER_CANCELED passes" "  got: $ans"
     check "U19 the parent is told with that reason" "$(txt "$(call "$PAR" board '{}')")" "u5_w6 stopped without a reply to task $T (USER_CANCELED)"
+
+    # T6: agy Stop while a background task is running (fullyIdle=false or "1 task(s)" on screen) or continuing after reminder
+    AW=$(hk_agent agy u5_wbg1); t set -p -t "$AW" @cntctr_parent "$PAR"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg1","text":"run a long test suite"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}')
+    emptyans "$ans" && ok_ || bad "T6 agy Stop with fullyIdle=false does not hold" "  got: $ans"
+    same "T6 fullyIdle=false does not mark task reminded" "$(sqx "$CNTCTR_DB" "SELECT coalesce(max(reminded),0) FROM task_gate WHERE task='$T'")" 0
+    same "T6 fullyIdle=false does not tell parent" "$(stopped "$T")" 0
+    same "T6 fullyIdle=false keeps hook session busy" "$(sqx "$CNTCTR_DB" "SELECT stop_blocked FROM hook_sessions WHERE pane='$AW'")" 1
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}')
+    emptyans "$ans" && ok_ || bad "T6 repeated agy Stop with fullyIdle=false passes" "  got: $ans"
+    same "T6 repeated fullyIdle=false does not tell parent" "$(stopped "$T")" 0
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}')
+    same "T6 unreminded executionNum>0 does not claim after-one-reminder" "$(stopped "$T")" 0
+
+    AW=$(hk_agent agy u5_wbg2); t set -p -t "$AW" @cntctr_parent "$PAR"
+    t send-keys -t "$AW" -l "? for shortcuts     Gemini 4 Neon * high * 1 task(s) * /tasks"
+    t send-keys -t "$AW" Enter
+    expect_screen "T6 bg task status line visible" "$AW" "1 task(s)"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg2","text":"run tests in background"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    ans=$(a_stop "$AW" NO_TOOL_CALL 0)
+    emptyans "$ans" && ok_ || bad "T6 agy Stop with 1 task(s) on screen does not hold" "  got: $ans"
+    same "T6 screen 1 task(s) does not tell parent on first Stop" "$(stopped "$T")" 0
+    ans=$(a_stop "$AW" NO_TOOL_CALL 1)
+    same "T6 screen 1 task(s) does not tell parent on second Stop" "$(stopped "$T")" 0
+    check "T6 list reports agy with 1 task(s) after Stop as busy" "$(txt "$(call "$PAR" list '{}')")" "u5_wbg2 agy $AW alive busy"
+
+    AW=$(hk_agent agy u5_wbg3); t set -p -t "$AW" @cntctr_parent "$PAR"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg3","text":"fix and test"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    ans=$(a_stop "$AW" NO_TOOL_CALL 0)
+    same "T6 idle Stop gives one reminder" "$(printf '%s' "$ans" | jq -r '.decision')" continue
+    same "T6 parent not told on reminder" "$(stopped "$T")" 0
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}')
+    emptyans "$ans" && ok_ || bad "T6 continuation Stop with bg task passes" "  got: $ans"
+    same "T6 parent not told while continuation turn has bg task" "$(stopped "$T")" 0
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}')
+    same "T6 parent told once worker truly stops after reminder" "$(stopped "$T")" 1
 
     # U20: an agent without a parent is held for mail only, never for board news or an open task
     NP=$(hk_agent claude u5_np)
@@ -7532,6 +7593,7 @@ check "distill spawns a librarian" "$(txt "$out")" "spawned librarian-1 in %"
 LB=$(txt "$out" | sed 's/.* in \(%[0-9]*\) .*/\1/')
 expect_screen "librarian gets its task" "$LB" "You are the cntctr librarian for project"
 expect_screen "first librarian reads all history" "$LB" 'after=""'
+expect_screen "librarian saves distill checkpoint after each page" "$LB" "after each page"
 expect_screen "librarian is routed as standard" "$LB" "flags:  --model claude-sonnet-5-5 --effort medium"
 same "spawning alone does not advance the distill checkpoint" \
   "$(sq "$CNTCTR_DB" "SELECT count(*) FROM meta WHERE k LIKE 'last_distill:%'")" 0

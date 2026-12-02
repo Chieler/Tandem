@@ -62,12 +62,6 @@ static int glob_match(const char *pat, const char *str) {
     return *p == '\0';
 }
 
-static const char *class_name(enum code_class c) {
-    if (c == CODE_READ) return "read";
-    if (c == CODE_WRITE) return "write";
-    return "destructive";
-}
-
 /* POSIX single-quote escaping ('...' with '\'' for embedded single quotes). */
 static char *code_shell_quote(const char *s) {
     if (!s) s = "";
@@ -648,7 +642,7 @@ static void record_denied_line(struct run_state *r, const char *server, const ch
     free(line);
 }
 
-static char *build_grant_cmd(const char *project, const char *server, const char *tool, enum code_class eff, int user_scoped) {
+char *code_build_grant_cmd(const char *project, const char *server, const char *tool, enum code_class eff, int user_scoped) {
     char *qroot = code_shell_quote(project ? project : "");
     char *target = (eff == CODE_READ) ? jsfmt("%s.*", server) : jsfmt("%s.%s", server, tool);
     char *qtarget = code_shell_quote(target);
@@ -941,8 +935,8 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
         /* 1. Scope check (only narrows) */
         if (!scope_permits(opts, srv_copy, tool_copy)) {
             char *msg = jsfmt("tool %s.%s is outside run scope", srv_copy, tool_copy);
-            record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "denied");
-            record_denied_line(r, srv_copy, tool_copy, class_name(eff_class), msg, NULL);
+            record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "denied");
+            record_denied_line(r, srv_copy, tool_copy, code_class_name(eff_class), msg, NULL);
             JSValue ret = make_rejected_error(ctx, msg);
             free(msg);
             free(srv_copy);
@@ -966,12 +960,12 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
             return JS_ThrowInternalError(ctx, "interrupted");
         }
         if (grc != 0) {
-            char *gcmd = build_grant_cmd(opts->project, srv_copy, tool_copy, eff_class, kb_code_reg_user_scoped(r->db, reg_id));
+            char *gcmd = code_build_grant_cmd(opts->project, srv_copy, tool_copy, eff_class, kb_code_reg_user_scoped(r->db, reg_id));
             const char *w = why ? why : "denied";
             char *msg = jsfmt("%s.%s (%s) denied: %s; grant with: %s",
-                              srv_copy, tool_copy, class_name(eff_class), w, gcmd);
-            record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "denied");
-            record_denied_line(r, srv_copy, tool_copy, class_name(eff_class), w, gcmd);
+                              srv_copy, tool_copy, code_class_name(eff_class), w, gcmd);
+            record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "denied");
+            record_denied_line(r, srv_copy, tool_copy, code_class_name(eff_class), w, gcmd);
             JSValue ret = make_rejected_error(ctx, msg);
             free(why);
             free(gcmd);
@@ -1027,7 +1021,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
             return JS_ThrowInternalError(ctx, "interrupted");
         }
         if (!has_nd) {
-            char *gcmd = build_grant_cmd(opts->project, srv_copy, tool_copy, CODE_READ, kb_code_reg_user_scoped(r->db, reg_id));
+            char *gcmd = code_build_grant_cmd(opts->project, srv_copy, tool_copy, CODE_READ, kb_code_reg_user_scoped(r->db, reg_id));
             char *msg = jsfmt("%s.%s denied: no grant for server %s; grant with: %s",
                               srv_copy, tool_copy, srv_copy, gcmd);
             record_call_line(r, srv_copy, tool_copy, "unknown", 0, "denied");
@@ -1053,7 +1047,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
             free(tool_copy);
             return JS_ThrowInternalError(ctx, "interrupted");
         }
-        record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "error");
+        record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "error");
         JSValue ret = make_rejected_error(ctx, arg_err ? arg_err : "invalid arguments");
         free(arg_err);
         free(srv_copy);
@@ -1085,7 +1079,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
             json_object_put(args_obj);
             char *msg = jsfmt("%s.%s invalid arguments: %s", srv_copy, tool_copy, serr ? serr : "schema mismatch");
             free(serr);
-            record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "error");
+            record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "error");
             JSValue ret = make_rejected_error(ctx, msg);
             free(msg);
             free(srv_copy);
@@ -1106,7 +1100,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
         json_object_put(args_obj);
         char *msg = jsfmt("queued argument bytes limit exceeded (%zu + %zu > %zu; raise CNTCTR_CODE_MAX_QUEUE_BYTES)",
                           r->queued_bytes, args_bytes, r->max_queue_bytes);
-        record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "error");
+        record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "error");
         JSValue ret = make_rejected_error(ctx, msg);
         free(msg);
         free(srv_copy);
@@ -1117,7 +1111,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
         json_object_put(args_obj);
         char *msg = jsfmt("in-flight call limit reached (%d / %d; raise CNTCTR_CODE_MAX_INFLIGHT)",
                           r->inflight_count, r->max_inflight);
-        record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "error");
+        record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "error");
         JSValue ret = make_rejected_error(ctx, msg);
         free(msg);
         free(srv_copy);
@@ -1127,7 +1121,7 @@ static JSValue js_bridge_call(JSContext *ctx, JSValueConst this_val, int argc, J
 
     if (!opts->dispatch) {
         json_object_put(args_obj);
-        record_call_line(r, srv_copy, tool_copy, class_name(eff_class), 0, "error");
+        record_call_line(r, srv_copy, tool_copy, code_class_name(eff_class), 0, "error");
         JSValue ret = make_rejected_error(ctx, "no dispatcher configured");
         free(srv_copy);
         free(tool_copy);
@@ -1492,7 +1486,7 @@ static void settle_call(struct run_state *r, struct pending_call *pc, enum code_
     long long dur_ms = now_ns >= pc->start_mono_ns ? (long long)((now_ns - pc->start_mono_ns) / 1000000ULL) : 0;
 
     if (status == CODE_CALL_OK) {
-        record_call_line(r, pc->server, pc->tool, class_name(pc->eff_class), dur_ms, "ok");
+        record_call_line(r, pc->server, pc->tool, code_class_name(pc->eff_class), dur_ms, "ok");
         JSValue val = JS_UNDEFINED;
         if (is_json && payload && *payload) {
             val = JS_ParseJSON(ctx, payload, strlen(payload), "<tool_result>");
@@ -1518,13 +1512,13 @@ static void settle_call(struct run_state *r, struct pending_call *pc, enum code_
         JS_FreeValue(ctx, val);
     } else if (status == CODE_CALL_DENIED) {
         const char *reason = (payload && *payload) ? payload : "denied";
-        record_call_line(r, pc->server, pc->tool, class_name(pc->eff_class), dur_ms, "denied");
-        record_denied_line(r, pc->server, pc->tool, class_name(pc->eff_class), reason, grant_cmd);
+        record_call_line(r, pc->server, pc->tool, code_class_name(pc->eff_class), dur_ms, "denied");
+        record_denied_line(r, pc->server, pc->tool, code_class_name(pc->eff_class), reason, grant_cmd);
         char *msg = (grant_cmd && *grant_cmd)
             ? jsfmt("%s.%s (%s) denied: %s; grant with: %s",
-                    pc->server, pc->tool, class_name(pc->eff_class), reason, grant_cmd)
+                    pc->server, pc->tool, code_class_name(pc->eff_class), reason, grant_cmd)
             : jsfmt("%s.%s (%s) denied: %s",
-                    pc->server, pc->tool, class_name(pc->eff_class), reason);
+                    pc->server, pc->tool, code_class_name(pc->eff_class), reason);
         JSValue err = JS_NewError(ctx);
         if (!JS_IsException(err)) {
             JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, msg),
@@ -1537,7 +1531,7 @@ static void settle_call(struct run_state *r, struct pending_call *pc, enum code_
         free(msg);
     } else {
         const char *reason = (payload && *payload) ? payload : "tool call failed";
-        record_call_line(r, pc->server, pc->tool, class_name(pc->eff_class), dur_ms, "error");
+        record_call_line(r, pc->server, pc->tool, code_class_name(pc->eff_class), dur_ms, "error");
         JSValue err = JS_NewError(ctx);
         if (!JS_IsException(err)) {
             JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, reason),

@@ -52,6 +52,8 @@ struct code_run_out {
 };
 
 void code_run_out_free(struct code_run_out *o);
+char *code_build_grant_cmd(const char *project, const char *server, const char *tool,
+                           enum code_class eff, int user_scoped);
 /* Always executes on a dedicated pthread with stack size >= max_stack_bytes + 8 MiB. */
 int code_js_run(const struct code_run_opts *opts, struct code_run_out *out);
 

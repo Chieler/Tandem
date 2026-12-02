@@ -29,7 +29,7 @@
 
 extern char **environ;
 
-static char *fmt(const char *f, ...) {
+char *fmt(const char *f, ...) {
     va_list ap;
     char *s;
     va_start(ap, f);

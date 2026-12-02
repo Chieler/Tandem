@@ -61,7 +61,8 @@ int kb_mail_finish(sqlite3 *db, long long post, enum kb_mail_finish outcome, int
                    time_t now); /* 1 finished, 0 unmatched, -1 error */
 int kb_mail_reconcile(sqlite3 *db, time_t now, int wake_sec); /* SQLite result code */
 char *kb_board_mail(sqlite3 *db, const char *scope, const char *me, const char *pane, const char *socket, long long server_start, int limit);
-char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane, const char *socket, long long server_start, int limit);   /* "<UTC time> <sender>: <text>" lines, oldest first */
+char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane, const char *socket,
+               long long server_start, int limit, size_t max_bytes, int *kept_out, int *trimmed_out);   /* "<UTC time> <sender>: <text>" lines, oldest first */
 
 /* Fleet tools: script-backed MCP tools. Drafts are private to their author; see the spec's "Resolving a name". */
 struct kb_tool {
@@ -108,6 +109,7 @@ int kb_omitted(sqlite3 *db, const char *scope, const char *me, const char *pane,
 
 /* Code mode: downstream MCP servers, per-instance catalogs, per-project grants, and stored runs. */
 enum code_class { CODE_READ = 1, CODE_WRITE = 2, CODE_DESTRUCTIVE = 3 };
+const char *code_class_name(enum code_class c);
 /* code_grants.project of the user-wide policy a human sets with `cntctr code grant --all-projects`: access read/deny only,
  * human only, user-scoped servers only. Real project keys are absolute roots, so it cannot collide with one. A rule of this
  * scope applies in every project where its server is effective; a project-local access rule beats it, a deny from either

@@ -106,43 +106,6 @@ static void cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
 #endif
 }
 
-static char *mcp_shell_quote(const char *s) {
-    if (!s) s = "";
-    size_t cap = 3;
-    for (const char *p = s; *p; p++) cap += (*p == '\'') ? 4 : 1;
-    char *out = malloc(cap), *o = out;
-    if (!out) abort();
-    *o++ = '\'';
-    for (const char *p = s; *p; p++) {
-        if (*p == '\'') {
-            memcpy(o, "'\\''", 4);
-            o += 4;
-        } else {
-            *o++ = *p;
-        }
-    }
-    *o++ = '\'';
-    *o = '\0';
-    return out;
-}
-
-static char *build_grant_cmd(const char *project, const char *server, const char *tool, enum code_class eff, int user_scoped) {
-    char *qroot = mcp_shell_quote(project ? project : "");
-    char *target = (eff == CODE_READ) ? mfmt("%s.*", server) : mfmt("%s.%s", server, tool);
-    char *qtarget = mcp_shell_quote(target);
-    const char *lvl = (eff == CODE_READ) ? "read" : "allow";
-    char *cmd = mfmt("cd %s && cntctr code grant %s %s", qroot, qtarget, lvl);
-    if (eff == CODE_READ && user_scoped && strcmp(server, "cntctr") != 0) {   /* a read grant can also be user-wide, but only for a user-scoped server */
-        char *all = mfmt("%s (all projects: cntctr code grant --all-projects %s read)", cmd, qtarget);
-        free(cmd);
-        cmd = all;
-    }
-    free(qroot);
-    free(target);
-    free(qtarget);
-    return cmd;
-}
-
 const char *code_owner_project(const struct code_server_row *srv, const char *project) {
     if (!srv) return "";
     if (srv->scope_project[0] != '\0') return srv->scope_project;
@@ -261,13 +224,13 @@ static sqlite3 *open_db_deadline(const char *db_path, struct db_deadline_ctx *ct
 
 /* ---- Subprocess spawn (fork_mu + scrubbed env + env_json + FD_CLOEXEC + full close sweep) ---- */
 
-static void free_strv(char **v) {
+void code_free_strv(char **v) {
     if (!v) return;
     for (size_t i = 0; v[i]; i++) free(v[i]);
     free(v);
 }
 
-static int compute_max_fd(void) {
+int code_compute_max_fd(void) {
     int maxfd = getdtablesize();
     long sc_max = sysconf(_SC_OPEN_MAX);
     if (sc_max > maxfd && sc_max < INT_MAX) maxfd = (int)sc_max;
@@ -476,13 +439,13 @@ static int spawn_mcp_process(const struct code_server_row *srv, const char *owne
     char **envp = build_server_envp(srv->env_json, &path_env);
     char *exe = resolve_executable(srv->command, path_env, err);
     if (!exe) {
-        free_strv(envp);
+        code_free_strv(envp);
         return -1;
     }
     char **argv = build_server_argv(srv->command, srv->args_json);
     const char *cwd = (owner_project && *owner_project) ? owner_project : getenv("HOME");
     if (!cwd || !*cwd) cwd = "/";
-    int maxfd = compute_max_fd();
+    int maxfd = code_compute_max_fd();
 
     int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1}, pexec[2] = {-1, -1};
     pid_t pid = -1;
@@ -548,8 +511,8 @@ static int spawn_mcp_process(const struct code_server_row *srv, const char *owne
     if (g_mcp_fork_mu) pthread_mutex_unlock(g_mcp_fork_mu);
 
     free(exe);
-    free_strv(argv);
-    free_strv(envp);
+    code_free_strv(argv);
+    code_free_strv(envp);
 
     if (pin[0] >= 0) close(pin[0]);
     if (pout[1] >= 0) close(pout[1]);
@@ -3000,7 +2963,7 @@ static void ctrl_handle_call(struct code_pool *p, struct mcp_instance *inst, str
         int user_scoped = grc != 0 && kb_code_reg_user_scoped(db, inst->srv.reg_id);
         sqlite3_close(db);
         if (grc != 0) {
-            char *gcmd = build_grant_cmd(job->project, job->server, job->tool, eff, user_scoped);
+            char *gcmd = code_build_grant_cmd(job->project, job->server, job->tool, eff, user_scoped);
             finish_call_job(p, job, CODE_CALL_DENIED, why ? why : "denied", 0, gcmd);
             free(why);
             free(gcmd);

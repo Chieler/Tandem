@@ -20,6 +20,8 @@ void code_pool_free(struct code_pool *p);
 
 /* Helper computing owner_project: "" for user-shared, project for --project or --isolated. */
 const char *code_owner_project(const struct code_server_row *srv, const char *project);
+void code_free_strv(char **v);
+int code_compute_max_fd(void);
 
 /* One-shot direct stdio probe (scrubbed env + env_json, full MCP init + paginated tools/list) without
  * starting the daemon; persists code_catalogs(reg_id, owner_project). Used by CLI discover/grant. */
