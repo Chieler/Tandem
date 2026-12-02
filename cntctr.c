@@ -784,7 +784,7 @@ static const char *LIMITS[] = {
 };
 /* Working markers, observed 2026-11-08: Claude Code and Codex status line ("esc to interrupt"),
  * agy model turn ("esc to cancel"), agy background shell task ("1 task(s) · /tasks"). */
-static const char *BUSY[] = {"esc to interrupt", "esc to cancel", "[0-9]+ task\\(s\\)"};
+static const char *BUSY[] = {"esc to interrupt", "esc to cancel", "[1-9][0-9]* task\\(s\\) (·|\\*) /tasks"};
 static regex_t limit_re[sizeof LIMITS / sizeof *LIMITS], busy_re[sizeof BUSY / sizeof *BUSY], resets_re;
 
 enum pstate { P_IDLE, P_BUSY, P_PERMISSION, P_LIMITED, P_DEAD };
@@ -5161,22 +5161,15 @@ static int stop_normal(const char *harness, const struct hook_event *event) {
     return strcmp(harness, "agy") != 0 || !strcmp(event->reason, "NO_TOOL_CALL");
 }
 
-/* Match agy's status-line background task marker ("[1-9][0-9]* task(s)", case-insensitive) without needing main()'s regexes. */
-static int has_bg_tasks_text(const char *s) {
-    if (!s) return 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '1' || *p > '9') continue;
-        if (p > s && isdigit((unsigned char)p[-1])) continue;
-        const char *q = p + 1;
-        while (isdigit((unsigned char)*q)) q++;
-        if (strncasecmp(q, " task(s)", 8) == 0) return 1;
-    }
-    return 0;
-}
-
 static int pane_has_bg_tasks(const char *pane) {
     char *tail = pane_tail(pane);
-    int hit = has_bg_tasks_text(tail);
+    if (!tail) return 0;
+    regex_t re;
+    int hit = 0;
+    if (regcomp(&re, BUSY[2], REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0) {
+        hit = regexec(&re, tail, 0, NULL, 0) == 0;
+        regfree(&re);
+    }
     free(tail);
     return hit;
 }
@@ -5355,7 +5348,7 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
         g.ntasks = keep;
     }
     int bg_tasks = event->bg_tasks;
-    if (!bg_tasks && normal && !strcmp(harness, "agy") && pane_has_bg_tasks(pane)) bg_tasks = 1;
+    if (!event->bg_tasks_known && normal && !strcmp(harness, "agy") && pane_has_bg_tasks(pane)) bg_tasks = 1;
     if (normal && bg_tasks) {
         if (!record->stop_blocked && begin_hook_event(db, socket, pane, record)) {
             st = NULL;
@@ -5372,9 +5365,12 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
         }
         return NULL;
     }
+    int has_unreminded = 0;
+    for (int i = 0; worker && i < g.ntasks; i++)
+        if (!task_gate_flag(db, g.task[i].id, "reminded")) { has_unreminded = 1; break; }
     json_object *answer = NULL;
     int begun = 0;   /* the gate ran: a reminder was given or already had been */
-    if (normal && !event->loop && !record->stop_blocked) {
+    if (normal && ((!event->loop && !record->stop_blocked) || has_unreminded)) {
         struct mrow rows[MAIL_ROWS];
         int n = pending_rows(db, socket, pane, record->server_start, record->token, 0, rows, MAIL_ROWS);
         int taken = 0, named = 0;

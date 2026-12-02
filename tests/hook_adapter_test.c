@@ -61,6 +61,19 @@ int main(void) {
     json_object *large = hook_answer("codex", "UserPromptSubmit", HOOK_ATTACH, oversized);
     if (!large || json_object_object_length(large)) { fprintf(stderr, "FAIL codex size cap\n"); fail++; }
     if (large) json_object_put(large);
+    struct { const char *json; int known, bg; } fi_cases[] = {
+        {"{\"conversationId\":\"S\",\"executionNum\":0,\"fullyIdle\":true}", 1, 0},
+        {"{\"conversationId\":\"S\",\"executionNum\":0,\"fullyIdle\":false}", 1, 1},
+        {"{\"conversationId\":\"S\",\"executionNum\":0}", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof fi_cases / sizeof *fi_cases; i++) {
+        json_object *in = json_tokener_parse(fi_cases[i].json);
+        struct hook_event e = {0};
+        if (!in || !hook_parse("agy", "Stop", in, &e) || e.bg_tasks_known != fi_cases[i].known || e.bg_tasks != fi_cases[i].bg) {
+            fprintf(stderr, "FAIL fullyIdle parse %zu\n", i); fail++;
+        }
+        if (in) json_object_put(in);
+    }
     printf("ADAPTER: %zu fixtures, %d failures\n",sizeof fixtures/sizeof *fixtures,fail);
     return fail != 0;
 }

@@ -2152,7 +2152,12 @@ u5p5_run() {
     emptyans "$ans" && ok_ || bad "T6 repeated agy Stop with fullyIdle=false passes" "  got: $ans"
     same "T6 repeated fullyIdle=false does not tell parent" "$(stopped "$T")" 0
     ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}')
-    same "T6 unreminded executionNum>0 does not claim after-one-reminder" "$(stopped "$T")" 0
+    same "T6 unreminded executionNum>0 gives one reminder" "$(printf '%s' "$ans" | jq -r '.decision')" continue
+    same "T6 reminder marks task reminded" "$(sqx "$CNTCTR_DB" "SELECT coalesce(max(reminded),0) FROM task_gate WHERE task='$T'")" 1
+    same "T6 reminder does not yet tell parent" "$(stopped "$T")" 0
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}')
+    emptyans "$ans" && ok_ || bad "T6 Stop after late reminder passes" "  got: $ans"
+    same "T6 parent told once worker stops after late reminder" "$(stopped "$T")" 1
 
     AW=$(hk_agent agy u5_wbg2); t set -p -t "$AW" @cntctr_parent "$PAR"
     t send-keys -t "$AW" -l "? for shortcuts     Gemini 4 Neon * high * 1 task(s) * /tasks"
@@ -2161,10 +2166,10 @@ u5p5_run() {
     out=$(txt "$(call "$PAR" send '{"to":"u5_wbg2","text":"run tests in background"}')")
     T=${out#sent id=}; id=$(mailid "$T")
     a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
-    ans=$(a_stop "$AW" NO_TOOL_CALL 0)
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"terminationReason":"NO_TOOL_CALL"}')
     emptyans "$ans" && ok_ || bad "T6 agy Stop with 1 task(s) on screen does not hold" "  got: $ans"
     same "T6 screen 1 task(s) does not tell parent on first Stop" "$(stopped "$T")" 0
-    ans=$(a_stop "$AW" NO_TOOL_CALL 1)
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"terminationReason":"NO_TOOL_CALL"}')
     same "T6 screen 1 task(s) does not tell parent on second Stop" "$(stopped "$T")" 0
     check "T6 list reports agy with 1 task(s) after Stop as busy" "$(txt "$(call "$PAR" list '{}')")" "u5_wbg2 agy $AW alive busy"
 
@@ -2180,6 +2185,35 @@ u5p5_run() {
     same "T6 parent not told while continuation turn has bg task" "$(stopped "$T")" 0
     ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}')
     same "T6 parent told once worker truly stops after reminder" "$(stopped "$T")" 1
+
+    # T6b: explicit fullyIdle=true is not overridden by screen scrape
+    AW=$(hk_agent agy u5_wbg4); t set -p -t "$AW" @cntctr_parent "$PAR"
+    t send-keys -t "$AW" -l "? for shortcuts     Gemini 4 Neon · high · 1 task(s) · /tasks"
+    t send-keys -t "$AW" Enter
+    expect_screen "T6b middle-dot bg task line visible" "$AW" "1 task(s)"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg4","text":"finish after bg task"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    ans=$(a_stop "$AW" NO_TOOL_CALL 0)
+    same "T6b explicit fullyIdle=true is not overridden by screen scrape" "$(printf '%s' "$ans" | jq -r '.decision')" continue
+    ans=$(a_stop "$AW" NO_TOOL_CALL 1)
+    same "T6b explicit fullyIdle=true tells parent on second Stop" "$(stopped "$T")" 1
+
+    # T6b: pane body containing "3 task(s) done" with idle status line still gets reminder and notice
+    AW=$(hk_agent agy u5_wbg5); t set -p -t "$AW" @cntctr_parent "$PAR"
+    t send-keys -t "$AW" -l "3 task(s) done"
+    t send-keys -t "$AW" Enter
+    t send-keys -t "$AW" -l "? for shortcuts     Gemini 4 Neon * high"
+    t send-keys -t "$AW" Enter
+    expect_screen "T6b body text 3 task(s) done visible" "$AW" "3 task(s) done"
+    out=$(txt "$(call "$PAR" send '{"to":"u5_wbg5","text":"check task output"}')")
+    T=${out#sent id=}; id=$(mailid "$T")
+    a_pre "$AW" 0 "$(pointer "$id")" >/dev/null
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":0,"terminationReason":"NO_TOOL_CALL"}')
+    same "T6b 3 task(s) done with idle status line still gives reminder" "$(printf '%s' "$ans" | jq -r '.decision')" continue
+    same "T6b parent not told on reminder" "$(stopped "$T")" 0
+    ans=$(hk agy Stop "$AW" '{"conversationId":"S1","executionNum":1,"continuationActive":true,"terminationReason":"NO_TOOL_CALL"}')
+    same "T6b parent told once worker stops after reminder" "$(stopped "$T")" 1
 
     # U20: an agent without a parent is held for mail only, never for board news or an open task
     NP=$(hk_agent claude u5_np)

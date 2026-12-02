@@ -559,6 +559,7 @@ char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane,
         "SELECT datetime(at, 'unixepoch') || ' ' || sender || ': ' || text AS line FROM posts"
         " WHERE scope = ?1 AND NOT EXISTS (SELECT 1 FROM mail WHERE mail.post = posts.rowid AND NOT "
         KB_MAIL_FOR("mail", "?3", "?1", "?6", "?4", "?5") ") ORDER BY rowid DESC LIMIT ?2");
+    if (limit < 0) limit = 0;
     sqlite3_bind_text(st, 1, scope, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, limit);
     sqlite3_bind_text(st, 3, me, -1, SQLITE_TRANSIENT);
@@ -576,12 +577,6 @@ char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane,
         if (max_bytes && total + add > max_bytes) {
             trimmed = 1;
             break;
-        }
-        if (kept == cap) {
-            cap *= 2;
-            rows = realloc(rows, cap * sizeof *rows);
-            lens = realloc(lens, cap * sizeof *lens);
-            if (!rows || !lens) abort();
         }
         rows[kept] = strdup(s);
         if (!rows[kept]) abort();

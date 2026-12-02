@@ -41,8 +41,10 @@ int hook_parse(const char *harness, const char *event, json_object *input, struc
         (!strcmp(event, "PreInvocation") ? int_field(input, "invocationNum") > 0 :
          int_field(input, "executionNum") > 0 || int_field(input, "continuationActive") != 0);
     json_object *fi = NULL;
-    out->bg_tasks = agy && !strcmp(event, "Stop") &&
-                    json_object_object_get_ex(input, "fullyIdle", &fi) && !json_object_get_boolean(fi);
+    int has_fi = agy && !strcmp(event, "Stop") &&
+                 json_object_object_get_ex(input, "fullyIdle", &fi) && json_object_is_type(fi, json_type_boolean);
+    out->bg_tasks_known = has_fi;
+    out->bg_tasks = has_fi && !json_object_get_boolean(fi);
     return *out->session != 0;
 }
 json_object *hook_answer(const char *harness, const char *event, enum hook_answer_kind kind, const char *text) {
