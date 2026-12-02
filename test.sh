@@ -216,13 +216,14 @@ audit_t5_core_run() {
   call "$pane" project '{"key":"audit-board"}' >/dev/null
   sq "$CNTCTR_DB" "
     INSERT INTO posts(scope,sender,text,at)
-    VALUES ('audit-board','sender','earliest body '||printf('%.*c',6000,'x'),1700000000),
-           ('audit-board','sender','middle body '||printf('%.*c',6000,'x'),1700000001),
-           ('audit-board','sender','latest body '||printf('%.*c',6000,'x'),1700000002);"
+    VALUES ('audit-board','sender','earliest body '||printf('%.*c',6000,'x'),strftime('%s','now')),
+           ('audit-board','sender','middle body '||printf('%.*c',6000,'x'),strftime('%s','now')+1),
+           ('audit-board','sender','latest body '||printf('%.*c',6000,'x'),strftime('%s','now')+2);"
   result=$(txt "$(call "$pane" board '{}')")
   same "default board bounds the combined body bytes" "$((${#result} < 13000))" 1
   check "default board shows the newest body" "$result" "latest body"
-  check "default board points to the full board" "$result" "[more: call board limit="
+  check "default board points to mail ids first" "$result" "[more: older rows trimmed to fit 12 KiB; board mode=mail"
+  refute "trimmed board still marks the posts seen" "$(call "$pane" recall "{}")" "unread board posts"
   check "explicit board limit retrieves an omitted body" "$(txt "$(call "$pane" board '{"limit":3}')")" "earliest body"
   t kill-pane -t "$pane"
 }

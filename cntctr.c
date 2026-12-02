@@ -2813,7 +2813,7 @@ static int tool_board(json_object *a, char **res) {
         id = end + 1;
     }
     free(shown);
-    if (*caller_name && !peek && limit == requested) set_seen(caller_name, newest);
+    if (*caller_name && !peek) set_seen(caller_name, newest);
     if (omitted_mail > 0) {
         char *more = fmt("%s%sOlder mail is available with board mode=mail.", out, *out ? "\n" : "");
         free(out);
@@ -2826,7 +2826,7 @@ static int tool_board(json_object *a, char **res) {
     }
     sqlite3_close(db);
     if (limit < requested) {
-        char *more = fmt("%s%s[more: call board limit=%d for full posts or board mode=mail for mail IDs]",
+        char *more = fmt("%s%s[more: older rows trimmed to fit 12 KiB; board mode=mail lists mail IDs, board id=N reads one, board limit=%d shows full posts]",
                          out, *out ? "\n" : "", requested);
         free(out);
         out = more;
