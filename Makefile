@@ -47,7 +47,22 @@ test-json-c: build/json-c/release-test
 test: cntctr-test test-json-c
 	BIN=./cntctr-test bash test.sh
 
+COV_BIN = build/cov/cntctr-test
+COV_FLAGS = -fprofile-instr-generate -fcoverage-mapping
+
+$(COV_BIN): cntctr.c kb.c kb.h fleet.c fleet.h hooks.c hooks.h usage.c code_schema.c code_schema.h code_js.c code_js.h code_mcp.c code_mcp.h code_daemon.c code_daemon.h $(QJS_TEST_OBJS) $(JSONC_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang -std=c11 -g -O1 -Wall -Wextra -Werror -DCNTCTR_TEST_HOOKS -fsanitize=address,undefined $(COV_FLAGS) $(FLAGS) -o $@ cntctr.c kb.c fleet.c hooks.c usage.c code_schema.c code_js.c code_mcp.c code_daemon.c $(QJS_TEST_OBJS) $(JSONC_TEST_OBJS) $(LIBS)
+	@ln -sf ../../watch.sh $(dir $@)watch.sh
+
+cov: $(COV_BIN)
+	@rm -rf build/cov/prof && mkdir -p build/cov/prof
+	@rc=0; MallocNanoZone=0 LLVM_PROFILE_FILE="$(CURDIR)/build/cov/prof/cntctr-%8m.profraw" BIN="$(CURDIR)/$(COV_BIN)" bash test.sh < /dev/null || rc=$$?; \
+	xcrun llvm-profdata merge -sparse build/cov/prof/*.profraw -o build/cov/merged.profdata && \
+	xcrun llvm-cov report $(COV_BIN) -instr-profile=build/cov/merged.profdata -ignore-filename-regex='vendor/.*'; \
+	exit $$rc
+
 clean:
 	rm -rf cntctr cntctr-test build *.dSYM
 
-.PHONY: test test-json-c clean
+.PHONY: test test-json-c clean cov
