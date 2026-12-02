@@ -22,19 +22,18 @@ void kb_test_guard(const char *path);
 #define kb_test_guard(path) ((void)(path))
 #endif
 sqlite3 *kb_open_timeout(const char *path, char **err, int timeout_ms);
-sqlite3 *kb_open(const char *path, char **err);   /* creates the schema; *err is malloc'd on failure */
 int kb_put(sqlite3 *db, const struct kb_entry *e, char id[64]);   /* 0, or -1 */
 int kb_lookup(sqlite3 *db, const char *id, char layer[16], long long *mem_id);   /* 0 if found */
 char *kb_show(sqlite3 *db, const char *id);   /* every field, or NULL */
 /* Entry lists are "id [layer] title — summary" lines, "" when empty. The caller frees them.
  * s2 may be NULL; layer NULL means insight, skill and doc (plus history in kb_search if `history`). */
-char *kb_index(sqlite3 *db, const char *s1, const char *s2, const char *layer, const char *since, int limit);
+char *kb_index(sqlite3 *db, const char *s1, const char *s2, const char *layer, const char *since, const char *after, int limit);
 char *kb_search(sqlite3 *db, const char *s1, const char *s2, const char *query, const char *layer, int history, int limit);
 char *kb_by_mem(sqlite3 *db, long long mem_id);   /* the live entry mirrored as claude-mem `mem_id`, or NULL */
 int kb_supersede(sqlite3 *db, const char *id, const char *by);   /* 0, or -1 if no such entry */
 void kb_set_mem(sqlite3 *db, const char *id, long long mem_id);
 char *kb_meta_get(sqlite3 *db, const char *k);
-void kb_meta_set(sqlite3 *db, const char *k, const char *v);
+int kb_distill_checkpoint(sqlite3 *db, const char *scope, const char *id);
 char *kb_project_get(sqlite3 *db, const char *root);
 void kb_project_set(sqlite3 *db, const char *root, const char *key);   /* an empty key removes the override */
 int kb_post(sqlite3 *db, const char *scope, const char *sender, const char *text);   /* 0, or -1 */
@@ -66,9 +65,9 @@ char *kb_board(sqlite3 *db, const char *scope, const char *me, const char *pane,
 
 /* Fleet tools: script-backed MCP tools. Drafts are private to their author; see the spec's "Resolving a name". */
 struct kb_tool {
-    char project[1024], name[64], status[16], interpreter[16], author[128];
+    char name[64], status[16], interpreter[16], author[128];
     int version, net, timeout;
-    char *description, *input_schema, *script;
+    char *project, *description, *input_schema, *script;
 };
 void kb_tool_free(struct kb_tool *t);
 int kb_tool_save_draft(sqlite3 *db, const char *project, const char *author, const char *author_model,
@@ -87,7 +86,6 @@ int kb_tool_define(sqlite3 *db, const char *project, const char *author, const c
                    const char *name, const char *description, const char *schema,
                    const char *interpreter, const char *script, int net, int timeout,
                    int publish, int *version, char **superseded);
-int kb_tool_publish(sqlite3 *db, const char *project, const char *author, const char *name, int *version, char **superseded);
 int kb_tool_bind(sqlite3 *db, const char *project, const char *name, int version,
                  const char *pane, const char *model, const char *review_root);   /* rows changed: 0 or 1 */
 int kb_tool_escalate(sqlite3 *db, const char *project, const char *name, int version);   /* pending -> escalated; rows changed */

@@ -158,6 +158,154 @@ newpane() {
     echo "$pane"
 }
 
+audit_t5_distill_run() {
+  local pane first second cursor res
+  local CNTCTR_DB="$TMPD/t5-distill.db"
+  export CNTCTR_DB
+  pane=$(newpane t5_distill)
+  call "$pane" project '{"key":"audit-distill"}' >/dev/null
+  sq "$CNTCTR_DB" "
+    PRAGMA trusted_schema=ON;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<205)
+    INSERT INTO entries(id,layer,scope,title,summary,visibility,created,updated)
+    SELECT printf('hist-%03d',i),'history','audit-distill','distill fixture','fixture','project',1700000000,1700000000 FROM n;
+    INSERT INTO entries(id,layer,scope,title,summary,visibility,created,updated)
+    VALUES ('foreign','history','another-project','foreign history','fixture','project',1700000000,1700000000);
+    INSERT INTO meta(k,v) VALUES ('last_distill:audit-distill','2025-01-01 00:00:00');"
+  first=$(txt "$(call "$pane" recall '{"layer":"history","scope":"project","after":"","limit":200}')")
+  same "distill first page starts at oldest history" "$(awk 'NR==1 {print $1}' <<<"$first")" hist-001
+  cursor=$(awk 'END {print $1}' <<<"$first")
+  same "distill first page ends at row 200" "$cursor" hist-200
+  res=$(call "$pane" recall "$(jq -nc --arg after "$cursor" '{layer:"history",scope:"project",after:$after,limit:200}')")
+  second=$(txt "$res")
+  same "distill pages across equal timestamps without gaps" "$(awk '{print $1}' <<<"$second" | paste -sd ' ' -)" \
+    "hist-201 hist-202 hist-203 hist-204 hist-205"
+  same "distill history ends after the last entry" \
+    "$(txt "$(call "$pane" recall '{"layer":"history","scope":"project","after":"hist-205"}')")" "no entries"
+  res=$(call "$pane" distill '{"through":"foreign"}')
+  same "distill rejects a checkpoint from another project" "$(iserr "$res")" true
+  res=$(call "$pane" distill '{"through":"hist-200"}')
+  same "distill explicitly saves a processed history entry" "$(txt "$res")" "distilled through hist-200"
+  call "$pane" distill '{"through":"hist-100"}' >/dev/null
+  same "distill checkpoint cannot move backward" \
+    "$(sq "$CNTCTR_DB" "SELECT v FROM meta WHERE k='last_distill:audit-distill'")" hist-200
+  t kill-pane -t "$pane"
+}
+
+audit_t5_core_run() {
+  local pane prefix key1 key2 result
+  local CNTCTR_DB="$TMPD/t5-core.db"
+  export CNTCTR_DB
+  pane=$(newpane t5_core)
+  prefix=$(printf '%01023d' 0)
+  key1="${prefix}one"; key2="${prefix}two"
+  call "$pane" project "$(jq -nc --arg key "$key1" '{key:$key}')" >/dev/null
+  call "$pane" note '{"layer":"insight","title":"first project","summary":"long key marker"}' >/dev/null
+  call "$pane" project "$(jq -nc --arg key "$key2" '{key:$key}')" >/dev/null
+  same "long project keys with the same prefix keep distinct knowledge" \
+    "$(txt "$(call "$pane" recall '{"scope":"project"}')")" "no entries"
+  call "$pane" project "$(jq -nc --arg key "$key1" '{key:$key}')" >/dev/null
+  check "switching back restores the full long project key" "$(txt "$(call "$pane" recall '{}')")" "long key marker"
+  sq "$CNTCTR_DB" "
+    INSERT INTO tools(project,name,version,status,author,description,input_schema,interpreter,script,verdict_reason)
+    VALUES ('$key1','long_key_tool',1,'revoked','sender','','{}','sh','true','key one reason'),
+           ('$key2','long_key_tool',1,'revoked','sender','','{}','sh','true','key two reason');"
+  check "fleet tool lookup uses the full project key" \
+    "$(txt "$(call "$pane" use '{"tool":"long_key_tool"}')")" "key one reason"
+
+  call "$pane" project '{"key":"audit-board"}' >/dev/null
+  sq "$CNTCTR_DB" "
+    INSERT INTO posts(scope,sender,text,at)
+    VALUES ('audit-board','sender','earliest body '||printf('%.*c',6000,'x'),1700000000),
+           ('audit-board','sender','middle body '||printf('%.*c',6000,'x'),1700000001),
+           ('audit-board','sender','latest body '||printf('%.*c',6000,'x'),1700000002);"
+  result=$(txt "$(call "$pane" board '{}')")
+  same "default board bounds the combined body bytes" "$((${#result} < 13000))" 1
+  check "default board shows the newest body" "$result" "latest body"
+  check "default board points to the full board" "$result" "[more: call board limit="
+  check "explicit board limit retrieves an omitted body" "$(txt "$(call "$pane" board '{"limit":3}')")" "earliest body"
+  t kill-pane -t "$pane"
+}
+
+audit_t5_cancel_run() {
+  local sender worker idle id args buf writer ready i
+  local CNTCTR_DB="$TMPD/t5-cancel.db"
+  export CNTCTR_DB
+  sender=$(newpane t5_cancel_sender)
+  worker=$(newpane t5_cancel_worker)
+  idle=$(newpane t5_cancel_idle)
+  daemon_start "$sender"
+  daemon_send '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"gather","arguments":{"tasks":[{"kind":"send","to":"t5_cancel_worker","text":"claimed reply","cross":true},{"kind":"send","to":"t5_cancel_idle","text":"keep waiting","cross":true}],"timeout":30}}}'
+  expect_screen "cancel fixture leaves a second task pending" "$idle" "keep waiting"
+  expect_screen "cancel fixture sends the first task" "$worker" "claimed reply"
+  id=$(lastid "$worker")
+  buf="cntctr-reply-$id"
+  args=$(jq -nc --arg id "$id" '{id:$id,text:"answer rescued after SQLite writer releases"}')
+  same "worker replies while gather owns the answer" "$(txt "$(call "$worker" reply "$args")")" ok
+  for i in $(seq 40); do
+    t show-buffer -b "$buf" >/dev/null 2>&1 || break
+    sleep .1
+  done
+  [ "$i" -lt 40 ] && ok_ || bad "gather did not claim the reply buffer"
+
+  ready="$TMPD/t5-writer-ready"
+  python3 - "$CNTCTR_DB" "$ready" <<'PY' &
+import pathlib, sqlite3, sys, time
+with sqlite3.connect(sys.argv[1], timeout=5) as db:
+    db.execute("BEGIN IMMEDIATE")
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(7)
+PY
+  writer=$!
+  for i in $(seq 50); do
+    [ -f "$ready" ] && break
+    sleep .1
+  done
+  [ -f "$ready" ] && ok_ || bad "SQLite writer fixture failed to acquire the lock"
+  daemon_send '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}'
+  wait "$writer"
+  expect_screen "cancelled gather retries delivery after SQLite unlocks" "$sender" "answer rescued after SQLite writer releases"
+  buf="cntctr-claimed-$id"
+  for i in $(seq 40); do
+    t show-buffer -b "$buf" >/dev/null 2>&1 || break
+    sleep .1
+  done
+  if ! t show-buffer -b "$buf" >/dev/null 2>&1; then
+    ok_
+  else
+    bad "successful reply rescue deletes its tmux buffer"
+  fi
+  daemon_stop
+  t kill-pane -t "$sender"
+  t kill-pane -t "$worker"
+  t kill-pane -t "$idle"
+}
+
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = audit-t5-distill ]; then
+  audit_t5_distill_run
+  if [ "${ONLY:-}" = audit-t5-distill ]; then
+    printf '%d passed, %d failed\n' "$pass" "$fail"
+    [ "$fail" -eq 0 ]
+    exit $?
+  fi
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = audit-t5-core ]; then
+  audit_t5_core_run
+  if [ "${ONLY:-}" = audit-t5-core ]; then
+    printf '%d passed, %d failed\n' "$pass" "$fail"
+    [ "$fail" -eq 0 ]
+    exit $?
+  fi
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = audit-t5-cancel ]; then
+  audit_t5_cancel_run
+  if [ "${ONLY:-}" = audit-t5-cancel ]; then
+    printf '%d passed, %d failed\n' "$pass" "$fail"
+    [ "$fail" -eq 0 ]
+    exit $?
+  fi
+fi
+
 # Audit T2: exercise the reply buffer while a waiter still owns the task.
 t2_reply_run() {
   local sender worker other result id first different reply_text name option pane
@@ -2721,6 +2869,34 @@ lease_failed_spill() {
     sqx "$CNTCTR_DB" "DROP TRIGGER fail_spill_claim"
 }
 
+lease_preview_not_repeated() {
+  local pane id next payload body out args
+  pane=$(hk_agent claude lease_preview_once)
+  payload=$(head -c 18000 /dev/zero | tr '\0' x)
+  body=$(mail_text l0000083 "$payload")
+  id=$(mailput "$pane" l0000083 "$body" 1)
+  out=$(c_prompt "$pane" "$(pointer "$id")")
+  check "large prompt mail advertises its durable lookup" "$(ctx_c "$out")" "call board id=$id"
+  c_stop "$pane" >/dev/null
+  expire_mail "$id"
+  next=$(mailput "$pane" l00000a4 "$(mail_text l00000a4 'new mail can still wake this pane')")
+  daemon_start "$pane"
+  daemon_hello
+  expect_screen "automatic wake finds the next unpreviewed mail" "$pane" "$(pointer "$next")"
+  refute "the watcher does not type a second pointer for a preview" "$(screen "$pane")" "$(pointer "$id")"
+  same "expired hook preview stays unread on the board" "$(mstate "$id")" pending/1/0
+  out=$(c_prompt "$pane" "$(pointer "$next")")
+  check "next mail prompt attaches its own body" "$(ctx_c "$out")" "new mail can still wake this pane"
+  refute "next mail prompt does not re-attach expired preview" "$(ctx_c "$out")" "l0000083"
+  c_stop "$pane" >/dev/null
+  same "next mail delivers normally" "$(mstate "$next")" delivered/1/1
+  same "next mail turn does not re-stage or re-present expired preview" "$(mstate "$id")" pending/1/0
+  args=$(jq -nc --argjson id "$id" '{id:$id}')
+  same "board lookup still returns previewed mail in full" "$(txt "$(call "$pane" board "$args")")" "$body"
+  same "reading previewed mail acknowledges delivery" "$(mstate "$id")" delivered/1/1
+  daemon_stop
+}
+
 lease_late_terminal() {
     local S P bar job id out reconciling=${1:-0}
     S=$(newpane lease_terminal_sender); P=$(newpane "lease_late_$reconciling")
@@ -2900,6 +3076,7 @@ f8_6() {
     lease_failed_pointer_claim
     lease_start_second
     lease_failed_spill
+    lease_preview_not_repeated
     lease_late_terminal
     lease_late_terminal 1
     lease_failed_stop
@@ -3047,8 +3224,9 @@ b_race_retry() {
     b_race_wait_mail "race expired claim releases owner mail and charges a wake only" "$own" pending/1/2/0
     same "race retry records a new wake reservation" "$(sqx "$CNTCTR_DB" "$wake")" 0/1/1
     same "race retry preserves both foreign claims" "$(sqx "$CNTCTR_DB" "$other_rows")" "$other_claims"
+    # The reservation is committed before the watcher submits the pointer.
+    expect_screen "race retry types the owner's pointer" "$p" "$(pointer "$own")"
     daemon_stop
-    check "race retry types the owner's pointer" "$(screen "$p")" "$(pointer "$own")"
     refute "race retry has not sent the body" "$(screen "$p")" "own pane mail"
 
     sq "$CNTCTR_DB" "UPDATE hook_sessions SET wake_at=1 WHERE pane='$p' AND wake_reserved=1"
@@ -7352,12 +7530,16 @@ out=$(call "$KA" distill '{}')
 check "distill spawns a librarian" "$(txt "$out")" "spawned librarian-1 in %"
 LB=$(txt "$out" | sed 's/.* in \(%[0-9]*\) .*/\1/')
 expect_screen "librarian gets its task" "$LB" "You are the cntctr librarian for project"
-expect_screen "first librarian reads all history" "$LB" 'since="1970-01-01 00:00:00"'
+expect_screen "first librarian reads all history" "$LB" 'after=""'
 expect_screen "librarian is routed as standard" "$LB" "flags:  --model claude-sonnet-5-5 --effort medium"
+same "spawning alone does not advance the distill checkpoint" \
+  "$(sq "$CNTCTR_DB" "SELECT count(*) FROM meta WHERE k LIKE 'last_distill:%'")" 0
+same "librarian can save its distill checkpoint" \
+  "$(txt "$(call "$LB" distill "$(jq -nc --arg id "$hent" '{through:$id}')")")" "distilled through $hent"
 out=$(call "$KA" distill '{"model":"claude-sonnet-5","effort":"medium"}')
 check "next librarian gets a new name" "$(txt "$out")" "spawned librarian-2 in %"
 LB2=$(txt "$out" | sed 's/.* in \(%[0-9]*\) .*/\1/')
-expect_screen "next librarian starts at the last distill" "$LB2" 'since="20'
+expect_screen "next librarian resumes at the completed checkpoint" "$LB2" "after=\"$hent\""
 expect_screen "distill passes model and effort" "$LB2" "flags:  --model claude-sonnet-5 --effort medium"
 for i in $(seq 20); do
     call "$KA" note "{\"layer\":\"insight\",\"title\":\"par $i\",\"summary\":\"parallel note $i\"}" > "$TMPD/par.$i" &

@@ -465,7 +465,7 @@ The `skills/code-mode` skill gives agents the short version. The full design is 
 ./watch.sh    # in a spare tmux pane; refreshes every 2 s ($CNTCTR_WATCH_SECS)
 ```
 
-It shows live agents, the board, fleet tools, code mode (`cntctr code status --verbose`; `code: off` when the daemon is stopped, and it never starts it), the newest knowledge entries (`*` = copied to claude-mem, `x` = retired), private history, and when the librarian last ran.
+It shows live agents, the board, fleet tools, code mode (`cntctr code status --verbose`; `code: off` when the daemon is stopped, and it never starts it), the newest knowledge entries (`*` = copied to claude-mem, `x` = retired), private history, and the librarian's saved checkpoint. Set `CNTCTR_BIN` to use a specific binary. The default is `cntctr` on your PATH.
 
 <details>
 <summary><b>Five-step feature check with real agents</b></summary>
@@ -476,7 +476,7 @@ Ask your leader to:
 2. Spawn a worker with a task that mentions the insight's words. The task and reply appear under history, and the worker's window shows a `[cntctr knowledge: ...]` block.
 3. Have the worker reply with `insights=[...]`. They appear under knowledge.
 4. `post` something. It appears on the board and in other agents' unread counts; with `urgent=true` it also appears in their windows.
-5. `distill`. A `librarian-N` agent appears, `last distill` updates, and new or merged entries appear as it works; merged ones turn `x`.
+5. `distill`. A `librarian-N` agent appears and pages through project history. New or merged entries appear as it works. Merged entries turn `x`. The `last distill` checkpoint updates after the librarian saves its progress.
 
 </details>
 

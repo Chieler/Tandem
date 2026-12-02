@@ -38,7 +38,7 @@ for path,mid,model in [(repo,"m1","claude-main"),(worker,"m2","claude-worktree")
   line["message"]["id"]="sub"; line["message"]["usage"]["input_tokens"]=5
   with open(os.path.join(d,"session/subagents/sub.jsonl"),"w") as f: f.write(json.dumps(line)+"\n")
 for path,model in [(elsewhere,"codex-external"),(nongit,"codex-nongit"),(nongit+"-web","codex-nongit-sibling")]:
- lines=[{"type":"session_meta","payload":{"cwd":path}},{"type":"turn_context","payload":{"model":model}},{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":7}}}}]
+ lines=[{"type":"session_meta","payload":{"cwd":path}},{"type":"turn_context","payload":{"model":model}},{"timestamp":"2099-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":7}}}}]
  with open(os.path.join(base,"home/.codex/sessions/2026/01/01/rollout-"+model+".jsonl"),"w") as f:
   for line in lines: f.write(json.dumps(line)+"\n")
 now=datetime.datetime.now(datetime.timezone.utc)
@@ -47,6 +47,39 @@ for delta,inp,cache,out in [(-7200,10,3,2),(-30,100,30,20)]:
  lines.append({"timestamp":(now+datetime.timedelta(seconds=delta)).isoformat(),"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":inp,"cached_input_tokens":cache,"output_tokens":out}}}})
 with open(os.path.join(base,"home/.codex/sessions/2026/01/01/rollout-fixture.jsonl"),"w") as f:
  for line in lines: f.write(json.dumps(line)+"\n")
+
+def turn(path, model):
+    return {"type":"turn_context","payload":{"cwd":path,"model":model}}
+
+def tokens(timestamp, inp, cache, out):
+    event = {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+        "input_tokens":inp,"cached_input_tokens":cache,"output_tokens":out}}}}
+    if timestamp is not None:
+        event["timestamp"] = timestamp
+    return event
+
+ahead = datetime.timezone(datetime.timedelta(hours=2))
+behind = datetime.timezone(datetime.timedelta(hours=-2, minutes=-30))
+old = (now - datetime.timedelta(hours=2)).astimezone(ahead).isoformat()
+recent = (now - datetime.timedelta(seconds=30)).astimezone(behind).isoformat()
+lines = [
+    turn(worker, "codex-first"), tokens(old, 20, 4, 3), tokens(recent, 50, 10, 8),
+    turn(worker, "codex-second"), tokens(recent, 70, 14, 11), tokens(recent, 12, 16, 2),
+    turn(nongit, "codex-outside-turn"), tokens(recent, 90, 20, 14),
+    turn(worker, "codex-first"), tokens(recent, 105, 24, 16),
+    tokens("2026-99-99T00:00:00Z", 200, 40, 30), tokens(None, 250, 50, 40),
+]
+with open(os.path.join(base,"home/.codex/sessions/2026/01/01/rollout-turns.jsonl"),"w") as f:
+    for line in lines:
+        f.write(json.dumps(line)+"\n")
+
+for i, stamp in enumerate([old, recent, None, "bad timestamp", "2099-02-30T12:00:00Z"]):
+    line = {"type":"assistant","message":{"id":f"offset-{i}","model":"claude-offset",
+            "usage":{"input_tokens":10,"output_tokens":2}}}
+    if stamp is not None:
+        line["timestamp"] = stamp
+    with open(os.path.join(projects,enc(repo),"offsets.jsonl"), "a") as f:
+        f.write(json.dumps(line)+"\n")
 PY
 out=$(cd "$repo/.worktrees/worker" && HOME="$d/home" "$BIN" usage --since 1)
 printf '%s\n' "$out"
@@ -66,6 +99,13 @@ if printf '%s\n' "$nongit_out" | grep -q 'nongit-sibling'; then
     exit 1
 fi
 printf '%s\n' "$out" | grep -Eq 'codex-window +90 +27 +0 +18 +30.0%'
+printf '%s\n' "$out" | grep -Eq 'codex-first +45 +10 +0 +7 '
+printf '%s\n' "$out" | grep -Eq 'codex-second +32 +20 +0 +5 '
+printf '%s\n' "$out" | grep -Eq 'claude-offset +10 +0 +0 +2 '
+if printf '%s\n' "$out" | grep -q 'codex-outside-turn'; then
+  echo 'FAIL: Codex attributed an out-of-project turn'
+  exit 1
+fi
 printf '%s\n' "$out" | grep -q 'agy: not counted'
 fixture=$(CNTCTR_USAGE_CLAUDE_DIR="$root/fixtures/usage/claude" CNTCTR_USAGE_CODEX_DIR="$root/fixtures/usage/codex" CNTCTR_USAGE_CWD=/fixture/project "$BIN" usage --since 500000)
 printf '%s\n' "$fixture" | grep -Eq 'claude-fixture +10 +20 +30 +40'

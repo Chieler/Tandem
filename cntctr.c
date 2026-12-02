@@ -401,15 +401,16 @@ static sqlite3 *kb_timed(char **err, int timeout_ms) {
 
 static sqlite3 *kb(char **err) { return kb_timed(err, 5000); }
 
-struct project { char root[4096], key[1024], base[256]; };
+struct project { char root[4096], base[256]; char *key; };
+static void free_project(struct project *p) { free(p->key); }
 
-static void normalize_remote(const char *url, char *out, size_t n) {
+static char *normalize_remote(const char *url) {
     const char *s = strstr(url, "://");
     int scp = !s;
     s = s ? s + 3 : url;
     const char *at = strchr(s, '@'), *slash = strchr(s, '/');
     if (at && (!slash || at < slash)) s = at + 1;
-    snprintf(out, n, "%s", s);
+    char *out = strdup(s);
     char *colon = strchr(out, ':'), *sl = strchr(out, '/');
     if (scp && colon && (!sl || colon < sl)) *colon = '/';
     size_t len = strlen(out);
@@ -417,6 +418,7 @@ static void normalize_remote(const char *url, char *out, size_t n) {
     if (len > 4 && strcmp(out + len - 4, ".git") == 0) out[len -= 4] = '\0';
     while (len && out[len - 1] == '/') out[--len] = '\0';
     for (char *c = out; *c && *c != '/'; c++) *c = (char)tolower((unsigned char)*c);
+    return out;
 }
 
 /* The project a process working in `cwd` belongs to. */
@@ -429,16 +431,13 @@ static void resolve_cwd(sqlite3 *db, const char *cwd, struct project *p) {
     free(out);
     const char *slash = strrchr(p->root, '/');
     snprintf(p->base, sizeof p->base, "%s", slash && slash[1] ? slash + 1 : p->root);
-    char *key = kb_project_get(db, p->root);
-    if (key) {
-        snprintf(p->key, sizeof p->key, "%s", key);
-        free(key);
-        return;
-    }
+    free(p->key);
+    p->key = kb_project_get(db, p->root);
+    if (p->key) return;
     if (run(NULL, &out, (const char *[]){"git", "-C", p->root, "remote", "get-url", "origin", NULL}) == 0 && *out)
-        normalize_remote(out, p->key, sizeof p->key);
+        p->key = normalize_remote(out);
     else
-        snprintf(p->key, sizeof p->key, "%s", p->root);
+        p->key = strdup(p->root);
     free(out);
 }
 
@@ -529,7 +528,7 @@ static void log_history_in(const char *pane, const char *scope, const char *titl
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, pane, &p);
     char *summary = first_line(text, 200);
     struct kb_entry e = {.layer = "history", .scope = scope ? scope : p.key, .title = title, .summary = summary, .body = text,
@@ -549,7 +548,7 @@ static char *knowledge_hints(const char *text) {
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return strdup("");
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, caller_pane, &p);
     char *lines = kb_search(db, p.key, "global", text, NULL, 0, 5);
     sqlite3_close(db);
@@ -1080,7 +1079,7 @@ static int track(char id[9], int wait, char **err) {
     }
 
     if (db) {
-        struct project p;
+        struct project p __attribute__((cleanup(free_project))) = {0};
         resolve_project(db, caller_pane, &p);
         snprintf(opt, sizeof opt, "@cntctr_scope_%s", id);
         free(TMUXE(NULL, "set", "-s", opt, p.key));
@@ -1112,6 +1111,8 @@ static void untrack(const char *id) {
     snprintf(opt, sizeof opt, "@cntctr_to_%s", id);
     free(TMUXE(NULL, "set", "-su", opt));
     snprintf(opt, sizeof opt, "@cntctr_wait_%s", id);
+    free(TMUXE(NULL, "set", "-su", opt));
+    snprintf(opt, sizeof opt, "@cntctr_rescue_%s", id);
     free(TMUXE(NULL, "set", "-su", opt));
 }
 
@@ -1174,11 +1175,11 @@ static int buffer_exists(const char *buf) {
     return err == NULL;
 }
 
-/* Read and delete a paste buffer. The delete is the claim: when a timed-out
- * waiter and a replier race for one reply, only the side whose delete-buffer
- * succeeds delivers it, so every reply arrives exactly once. */
-static char *buffer_take(const char *buf) {
-    char *text, *err = NULL;
+/* Rename under the reply lock to claim the answer without losing its backup. */
+static char *buffer_take(const char *id) {
+    char buf[40], claimed[40], *text, *err = NULL;
+    snprintf(buf, sizeof buf, "cntctr-reply-%s", id);
+    snprintf(claimed, sizeof claimed, "cntctr-claimed-%s", id);
     int lock = lock_pane(buf, &err);
     free(err);
     if (lock < 0) return NULL;
@@ -1187,7 +1188,7 @@ static char *buffer_take(const char *buf) {
         close(lock);
         return NULL;
     }
-    if ((err = TMUXE(NULL, "delete-buffer", "-b", buf))) {
+    if ((err = TMUXE(NULL, "set-buffer", "-b", buf, "-n", claimed))) {
         free(err);
         free(text);
         close(lock);
@@ -1197,7 +1198,8 @@ static char *buffer_take(const char *buf) {
     return text;
 }
 
-static void notify_all(void);
+static void notify_fifos(char event);
+static int fifo_dir(char dir[4096]);
 
 static int route_mail(const char *pane, const char *name, const char *scope, const char *task, const char *text, int refuse_permission);
 
@@ -1235,13 +1237,38 @@ static int deliver_buffer_locked(const char *buf, const char *id, const char *ag
     return rc;
 }
 
-static int deliver_buffer(const char *buf, const char *id, const char *agent) {
+/* A rescue is local to both the knowledge database and the tmux server. */
+static int rescue_dir(char dir[4096], char prefix[128]) {
+    char def[4096];
+    struct stat db, socket;
+    if (!*self_socket || stat(kb_path(def, sizeof def), &db) < 0 ||
+        stat(self_socket, &socket) < 0 || fifo_dir(dir) != 0) return 0;
+    snprintf(prefix, 128, ".rescue-%llu-%llu-%llu-%llu-", (unsigned long long)db.st_dev,
+             (unsigned long long)db.st_ino, (unsigned long long)socket.st_dev, (unsigned long long)socket.st_ino);
+    return 1;
+}
+
+static int deliver_buffer(const char *buf, const char *id, const char *agent, int rescue) {
     char *err = NULL;
     int lock = lock_pane(buf, &err);
     free(err);
-    if (lock < 0) return -1;
-    int rc = deliver_buffer_locked(buf, id, agent);
-    close(lock);
+    int rc = lock < 0 ? -1 : deliver_buffer_locked(buf, id, agent);
+    char dir[4096], prefix[128];
+    if (rc < 0 && rescue && rescue_dir(dir, prefix)) {
+        char opt[48], *value = fmt("%s:%s", buf, agent);
+        snprintf(opt, sizeof opt, "@cntctr_rescue_%s", id);
+        char *why = TMUXE(NULL, "set", "-s", opt, value);
+        if (!why) {
+            char *hint = fmt("%s/%s%s", dir, prefix, id);
+            int fd = open(hint, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            if (fd >= 0) close(fd);
+            free(hint);
+        }
+        free(why);
+        free(value);
+    }
+    if (lock >= 0) close(lock);
+    if (rc < 0 && rescue) notify_fifos('r');
     return rc;
 }
 
@@ -1265,7 +1292,7 @@ static int poll_task(struct gathered *it) {
     snprintf(buf, sizeof buf, "cntctr-reply-%s", it->id);
     if (buffer_exists(buf)) {
         /* wait flag stays set so tool_reply never claims the buffer; untrack clears it */
-        if ((it->text = buffer_take(buf))) {
+        if ((it->text = buffer_take(it->id))) {
             it->status = "answered";
             return 1;
         }
@@ -1274,7 +1301,7 @@ static int poll_task(struct gathered *it) {
     enum pstate st = pane_state(it->pane, &resets);
     if (st == P_DEAD) {
         unwait(it->id);
-        if ((it->text = buffer_take(buf))) {   /* answered just before exiting */
+        if ((it->text = buffer_take(it->id))) {   /* answered just before exiting */
             it->status = "answered";
             return 1;
         }
@@ -1285,7 +1312,7 @@ static int poll_task(struct gathered *it) {
     }
     if (st == P_LIMITED) {
         unwait(it->id);   /* a reply after the reset goes to the caller's pane */
-        if ((it->text = buffer_take(buf))) {   /* replied between the last check and unwait */
+        if ((it->text = buffer_take(it->id))) {   /* replied between the last check and unwait */
             it->status = "answered";
             free(resets);
             return 1;
@@ -1325,20 +1352,21 @@ static void finish_pending(struct gathered *items, size_t n) {
         if (!it->status) {
             unwait(it->id);
             if (gone) {
-                deliver_buffer(buf, it->id, it->agent ? it->agent : "?");
+                deliver_buffer(buf, it->id, it->agent ? it->agent : "?", 1);
                 it->status = "timed_out";
-            } else if ((it->text = buffer_take(buf))) {
+            } else if ((it->text = buffer_take(it->id))) {
                 it->status = "answered";
             } else it->status = "timed_out";
         }
         if (strcmp(it->status, "answered") == 0) {
+            snprintf(buf, sizeof buf, "cntctr-claimed-%s", it->id);
             if (gone) {
-                /* A reply already read by this waiter still needs durable delivery on cancellation. */
                 unwait(it->id);
-                char *err = TMUXE(it->text, "load-buffer", "-b", buf, "-");
-                if (!err) deliver_buffer(buf, it->id, it->agent ? it->agent : "?");
-                free(err);
-            } else untrack(it->id);
+                deliver_buffer(buf, it->id, it->agent ? it->agent : "?", 1);
+            } else {
+                free(TMUXE(NULL, "delete-buffer", "-b", buf));
+                untrack(it->id);
+            }
         }
     }
 }
@@ -1840,7 +1868,7 @@ static void remember_reply(const char *id, const char *to, const char *sender, c
     sqlite3 *db = json_object_object_get_ex(a, "insights", &ins) && json_object_is_type(ins, json_type_array) ? kb(&err) : NULL;
     free(err);
     if (db) {
-        struct project p;
+        struct project p __attribute__((cleanup(free_project))) = {0};
         resolve_project(db, to ? to : caller_pane, &p);
         for (size_t i = 0; i < json_object_array_length(ins); i++) {
             const char *s = json_object_get_string(json_object_array_get_idx(ins, i));
@@ -2248,7 +2276,7 @@ static int tool_note(json_object *a, char **res) {
     json_object *sup = NULL;
     json_object_object_get_ex(a, "supersedes", &sup);
     size_t nsup = json_object_is_type(sup, json_type_array) ? json_object_array_length(sup) : 0;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     for (size_t i = 0; i < nsup; i++) {
@@ -2304,7 +2332,7 @@ static int tool_read(json_object *a, char **res) {
 
 static int tool_project(json_object *a, char **res) {
     const char *key = sarg(a, "key");
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     if (key) {
@@ -2317,11 +2345,14 @@ static int tool_project(json_object *a, char **res) {
 
 static int tool_recall(json_object *a, char **res) {
     const char *query = sarg(a, "query"), *layer = sarg(a, "layer"), *scope = sarg(a, "scope"), *since = sarg(a, "since");
+    const char *after = sarg(a, "after");
+    if (after && ((!layer || strcmp(layer, "history")) || (query && *query)))
+        return fail(res, strdup("after requires layer=history and no query"));
     json_object *v;
     int limit = json_object_object_get_ex(a, "limit", &v) ? json_object_get_int(v) : 20;
     limit = limit < 1 ? 1 : limit > 200 ? 200 : limit;
     if (layer && !*layer) layer = NULL;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     const char *s1 = p.key, *s2 = "global";
@@ -2347,9 +2378,10 @@ static int tool_recall(json_object *a, char **res) {
             free(names);
         }
     } else {
-        out = kb_index(db, s1, s2, layer, since, limit);
+        out = kb_index(db, s1, s2, layer, since, after, limit);
     }
     sqlite3_close(db);
+    if (!out) return fail(res, fmt("history cursor %s not found in the selected scope", after));
     if (*out) return ok(res, out);
     free(out);
     return ok(res, fmt("no entries"));
@@ -2375,23 +2407,34 @@ static int tool_forget(json_object *a, char **res) {
 
 static const char LIBRARIAN[] =
     "You are the cntctr librarian for project %s. Use the tools of the cntctr MCP server.\n"
-    "1. Call recall with layer=history, since=\"%s\" and limit=200 to read new work history, and recall with no query to read the index.\n"
+    "1. Call recall layer=history scope=project after=\"%s\" limit=200. Process entries oldest first. "
+    "Use the last entry ID as after for the next page. Repeat until recall says no entries. "
+    "Call recall with no arguments for the knowledge index.\n"
     "2. For each durable fact or procedure in that history, write an insight or skill with note, with refs set to the source ids.\n"
     "3. Consolidate duplicate or contradicting entries: write one entry with note supersedes=[their ids]. "
     "Entries that are not specific to this project go in scope=global.\n"
     "4. Call forget on entries whose code pointers (file:symbol) no longer exist; check them with Serena if you have it.\n"
-    "5. Reply with a short summary of what you changed.";
+    "5. Call distill through=<last history entry ID you processed> to save progress after your notes are written. "
+    "Skip this if you processed no entries. Reply with a short summary of what you changed.";
 
 static int tool_distill(json_object *a, char **res) {
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
-    char *mk = fmt("last_distill:%s", p.key), *since = kb_meta_get(db, mk), stamp[32], name[32], *pane;
-    time_t now = time(NULL);
-    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", gmtime(&now));
-    char *task = fmt(LIBRARIAN, p.key, since ? since : "1970-01-01 00:00:00");
+    const char *through = sarg(a, "through");
+    if (through) {
+        int saved = kb_distill_checkpoint(db, p.key, through);
+        sqlite3_close(db);
+        if (saved < 0) return fail(res, strdup("could not save the distill checkpoint"));
+        if (!saved) return fail(res, fmt("history entry %s is unknown, outside this project, or precedes its distill checkpoint", through));
+        return ok(res, fmt("distilled through %s", through));
+    }
+    char *mk = fmt("last_distill:%s", p.key), *after = kb_meta_get(db, mk), name[32], *pane;
+    /* Old timestamp checkpoints tracked spawn time and may have skipped history. */
+    char *task = fmt(LIBRARIAN, p.key, after && !strchr(after, ' ') ? after : "");
     sqlite3_close(db);
-    free(since);
+    free(after);
+    free(mk);
     for (int n = 1;; n++) {
         snprintf(name, sizeof name, "librarian-%d", n);
         if (!(pane = find_agent(name))) break;
@@ -2402,20 +2445,13 @@ static int tool_distill(json_object *a, char **res) {
     json_object_object_add(args, "harness", json_object_new_string(harness ? harness : "claude"));
     json_object_object_add(args, "name", json_object_new_string(name));
     json_object_object_add(args, "task", json_object_new_string(task));
+    json_object_object_add(args, "cwd", json_object_new_string(p.root));
     json_object_object_add(args, "wait", json_object_new_boolean(barg(a, "wait")));
     for (const char **k = (const char *[]){"timeout", "model", "effort", "tier", NULL}; *k; k++)
         if (json_object_object_get_ex(a, *k, &v)) json_object_object_add(args, *k, json_object_get(v));
     int r = tool_spawn(args, res);
     json_object_put(args);
     free(task);
-    /* Move the cursor only once a librarian exists, so a failed spawn doesn't skip history. */
-    char *err = NULL;
-    if (!r && (db = kb(&err))) {
-        kb_meta_set(db, mk, stamp);
-        sqlite3_close(db);
-    }
-    free(err);
-    free(mk);
     return r;
 }
 
@@ -2440,7 +2476,7 @@ static int unread_count(const char *pane, const char *name) {
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return 0;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, pane, &p);
     long long after = seen_of(name), newest = after;
     int count = 0;
@@ -2468,7 +2504,7 @@ static int mail_waiting(const char *pane, const char *name) {
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return 0;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, pane, &p);
     sqlite3_stmt *st = NULL;
     int waiting = 0;
@@ -2484,7 +2520,6 @@ static int mail_waiting(const char *pane, const char *name) {
 /* Keep `text` on the board of `scope` (NULL: every project); urgent posts also type into live agents except `skip_pane`
    (NULL: none). Returns the "posted to ..." summary, or the error. Leaves `db` open. */
 static char *announce(sqlite3 *db, const char *scope, const char *sender, const char *text, const char *skip_pane, int urgent) {
-    struct project q;
     char *panes, *posted = strdup("\n");   /* "\n" then "<key>\n" per board written, for scope NULL */
     if (scope && kb_post(db, scope, sender, text) != 0) {
         free(posted);
@@ -2505,7 +2540,7 @@ static char *announce(sqlite3 *db, const char *scope, const char *sender, const 
         return panes;
     }
     char *env = fmt("[cntctr board from=%s] %s", sender, text), *sent = strdup(""), *skipped = strdup(""), *save, *t;
-    char *seen = strdup("");   /* "\n<path>\t<key>" per path looked up: one lookup per distinct path, not per pane */
+    json_object *seen = json_object_new_object(); /* Cache a full key per distinct path. */
     for (char *line = strtok_r(panes, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char *dead = strchr(line, '\t'), *path = dead ? strchr(dead + 1, '\t') : NULL, *name = path ? strchr(path + 1, '\t') : NULL;
         if (!name || !name[1]) continue;
@@ -2513,22 +2548,19 @@ static char *announce(sqlite3 *db, const char *scope, const char *sender, const 
         *path++ = '\0';
         *name++ = '\0';
         if (strcmp(dead, "0") != 0 || (skip_pane && strcmp(line, skip_pane) == 0)) continue;
-        char *want = fmt("\n%s\t", path), *hit = strstr(seen, want);
-        if (hit) {
-            hit += strlen(want);
-            snprintf(q.key, sizeof q.key, "%.*s", (int)strcspn(hit, "\n"), hit);
-        } else {
+        json_object *cached;
+        if (!json_object_object_get_ex(seen, path, &cached)) {
+            struct project q __attribute__((cleanup(free_project))) = {0};
             resolve_cwd(db, path, &q);
-            t = fmt("%s%s%s", seen, want, q.key);
-            free(seen);
-            seen = t;
+            cached = json_object_new_string(q.key);
+            json_object_object_add(seen, path, cached);
         }
-        free(want);
-        if (scope && strcmp(q.key, scope) != 0) continue;
+        const char *key = json_object_get_string(cached);
+        if (scope && strcmp(key, scope) != 0) continue;
         if (!scope) {   /* a review copy resolves to its project's key, so each board is written once */
-            char *mark = fmt("\n%s\n", q.key);
-            if (!strstr(posted, mark) && kb_post(db, q.key, sender, text) == 0) {
-                t = fmt("%s%s\n", posted, q.key);
+            char *mark = fmt("\n%s\n", key);
+            if (!strstr(posted, mark) && kb_post(db, key, sender, text) == 0) {
+                t = fmt("%s%s\n", posted, key);
                 free(posted);
                 posted = t;
             }
@@ -2541,7 +2573,7 @@ static char *announce(sqlite3 *db, const char *scope, const char *sender, const 
         free(err);
     }
     free(posted);
-    free(seen);
+    json_object_put(seen);
     free(panes);
     free(env);
     char *r = fmt("posted to%s%s%s", *sent ? sent : " nobody else", *skipped ? "; skipped" : "", skipped);
@@ -2556,7 +2588,7 @@ static int tool_post(json_object *a, char **res) {
     if (need(res, a, "post", (const char *const[]){"text", NULL}, "{\"text\":\"...\"}")) return 1;
     if (strlen(text) > 500)
         return fail(res, fmt("post is %zu bytes (maximum 500); store the detail with note and post its id, or use send for one agent", strlen(text)));
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     if (!barg(a, "urgent")) {
@@ -2575,7 +2607,7 @@ static size_t utf8_prefix(const char *text, size_t end) {
     return end;
 }
 
-enum { BOARD_PAGE_BYTES = 32768 };
+enum { BOARD_PAGE_BYTES = 32768, BOARD_DEFAULT_BYTES = 12 * 1024 };
 
 /* peek: look without consuming (scripts reading the board must not mark mail read or move the seen cursor). */
 static int board_lookup(sqlite3 *db, const char *scope, json_object *a, json_object *v, int peek, char **res) {
@@ -2727,9 +2759,10 @@ static int board_index(sqlite3 *db, const char *scope, json_object *args, int li
 static int tool_board(json_object *a, char **res) {
     json_object *v;
     int peek = barg(a, "peek");   /* internal-only: set by code_rev_handler and serve_call; dispatch and those two strip any caller-supplied one */
-    int limit = json_object_object_get_ex(a, "limit", &v) ? json_object_get_int(v) : 20;
+    int explicit_limit = json_object_object_get_ex(a, "limit", &v);
+    int limit = explicit_limit ? json_object_get_int(v) : 20;
     limit = limit < 1 ? 1 : limit > 200 ? 200 : limit;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     if (json_object_object_get_ex(a, "mode", &v)) {
@@ -2755,6 +2788,11 @@ static int tool_board(json_object *a, char **res) {
     }
     char *key = pane_key(self_socket, caller_pane);
     char *out = kb_board(db, p.key, caller_name, key, self_socket, server_start, limit);
+    int requested = limit;
+    while (!explicit_limit && limit > 0 && strlen(out) > BOARD_DEFAULT_BYTES) {
+        free(out);
+        out = kb_board(db, p.key, caller_name, key, self_socket, server_start, --limit);
+    }
     long long after = seen_of(caller_name), newest = 0;
     int unseen = 0;
     free(kb_unread(db, p.key, caller_name, key, self_socket, server_start, after, &newest, &unseen));
@@ -2775,18 +2813,24 @@ static int tool_board(json_object *a, char **res) {
         id = end + 1;
     }
     free(shown);
-    if (*caller_name && !peek) set_seen(caller_name, newest);
+    if (*caller_name && !peek && limit == requested) set_seen(caller_name, newest);
     if (omitted_mail > 0) {
-        char *more = fmt("%s\nOlder mail is available with board mode=mail.", out);
+        char *more = fmt("%s%sOlder mail is available with board mode=mail.", out, *out ? "\n" : "");
         free(out);
         out = more;
     }
     if (omitted > 0) {
-        char *more = fmt("%s\n%d older unread posts were not shown", out, omitted);
+        char *more = fmt("%s%s%d older unread posts were not shown", out, *out ? "\n" : "", omitted);
         free(out);
         out = more;
     }
     sqlite3_close(db);
+    if (limit < requested) {
+        char *more = fmt("%s%s[more: call board limit=%d for full posts or board mode=mail for mail IDs]",
+                         out, *out ? "\n" : "", requested);
+        free(out);
+        out = more;
+    }
     if (*out) return ok(res, out);
     free(out);
     return ok(res, fmt("no posts"));
@@ -3041,7 +3085,7 @@ static void expire_reviews(void) {
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, caller_pane, &p);
     char *rows = kb_tool_expire(db, p.key), *save = NULL;
     if (*rows) notify_all();
@@ -3188,7 +3232,7 @@ static int tool_define(json_object *a, char **res) {
         free(model);
         model = strdup("");
     }
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) {
         free(model);
@@ -3236,7 +3280,7 @@ static int tool_verdict(json_object *a, char **res) {
     if (!verdict || (strcmp(verdict, "approve") && strcmp(verdict, "reject") && strcmp(verdict, "escalate")))
         return fail(res, fmt("verdict must be approve, reject or escalate"));
     if (!*self_pane) return fail(res, fmt("only the assigned reviewer can give a verdict"));
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);   /* the reviewer works in the copy, which maps to the project */
     if (!db) return 1;
     char status[16];
@@ -3289,7 +3333,7 @@ static int tool_verdict(json_object *a, char **res) {
 static int tool_revoke(json_object *a, char **res) {
     const char *name = sarg(a, "name"), *reason = sarg(a, "reason");
     if (need(res, a, "tool_revoke", (const char *const[]){"name", "reason", NULL}, "{\"name\":\"my_tool\",\"reason\":\"...\"}")) return 1;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
     char *reviews;
@@ -3369,7 +3413,7 @@ static int use_tool(const char *name, json_object *args, char **res) {
     expire_reviews();
     if (!*caller_pane)
         return fail(res, fmt("cntctr cannot tell which pane you are in; pass from=<your agent name, or your $TMUX_PANE if you were started by hand>"));
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     struct kb_tool t;
     sqlite3 *db = kb_for_caller(&p, res);
     if (!db) return 1;
@@ -3593,18 +3637,18 @@ static const char TOOLS[] =
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}},"
     "{\"name\":\"project\",\"description\":\"Show the project key your knowledge is filed under, or set key to override it for this repo (empty key removes the override).\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}," KFROM "}}}"
-    ",{\"name\":\"recall\",\"description\":\"Read the shared knowledge store before you explore. Without query: the index, "
-    "one line per entry, this project first, then global. With query: search, including work history. Use read for an entry's full text.\","
+    ",{\"name\":\"recall\",\"description\":\"List project then global knowledge. Search with query, including history. Use read for full entries.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},"
     "\"layer\":{\"type\":\"string\",\"enum\":[\"insight\",\"skill\",\"doc\",\"history\"]},"
     "\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"global\"]},"
     "\"since\":{\"type\":\"string\",\"description\":\"UTC 'YYYY-MM-DD HH:MM:SS'; index only\"},"
+    "\"after\":{\"type\":\"string\",\"description\":\"History index only. Empty starts oldest first. Page by last entry ID.\"},"
     "\"limit\":{\"type\":\"integer\",\"description\":\"Default 20, at most 200\"}," KFROM "}}},"
     "{\"name\":\"forget\",\"description\":\"Retire a stale or wrong knowledge entry (history cannot be forgotten).\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}"
-    ",{\"name\":\"distill\",\"description\":\"Spawn a librarian agent that turns recent work history into insights and skills "
-    "and merges duplicates in the knowledge store. Returns like spawn.\","
+    ",{\"name\":\"distill\",\"description\":\"Spawn a librarian to distill project history. Set through to save progress.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"through\":{\"type\":\"string\",\"description\":\"Last processed history entry ID\"},"
     "\"harness\":{\"type\":\"string\",\"enum\":[\"claude\",\"codex\",\"agy\"],\"description\":\"Default claude\"},"
     "\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},"
     "\"wait\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"integer\"},"
@@ -3613,7 +3657,7 @@ static const char TOOLS[] =
     "urgent=true also types it into every agent's pane now.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"urgent\":{\"type\":\"boolean\"},"
     "\"from\":{\"type\":\"string\",\"description\":\"Who you are, if this fails with a pane error (Codex): your agent name, or $TMUX_PANE\"}},\"required\":[\"text\"]}},"
-    "{\"name\":\"board\",\"description\":\"Posts, mail by id, or mode=mail.\","
+    "{\"name\":\"board\",\"description\":\"Read posts (default 20 rows, 12 KiB), mail by id, or mode=mail. Set limit for full posts.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"before\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\",\"enum\":[\"mail\"]}," KFROM "}}}"
     ",{\"name\":\"use\",\"description\":\"Run a fleet tool by name with arguments. Needed for drafts and from Codex (pass from). Published tools also appear directly on clients that support list_changed.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}," KFROM "},"
@@ -3712,7 +3756,7 @@ static json_object *tools_list(void) {
         return r;
     }
     if (!db) return r;
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     const char *key = "global";
     if (*self_pane) {
         resolve_project(db, self_pane, &p);
@@ -3792,7 +3836,7 @@ static int fifo_dir(char dir[4096]) {
 }
 
 /* Wake every cntctr of ours: one byte into each FIFO; the ones nobody reads any more are removed. */
-static void notify_all(void) {
+static void notify_fifos(char event) {
     char dir[4096];
     DIR *d = fifo_dir(dir) == 0 ? opendir(dir) : NULL;
     for (struct dirent *e; d && (e = readdir(d));) {
@@ -3803,7 +3847,7 @@ static void notify_all(void) {
         int fd = open(path, O_WRONLY | O_NONBLOCK), gone = fd < 0 && errno == ENXIO;
         if (fd >= 0) {
             ssize_t w;
-            while ((w = write(fd, "x", 1)) < 0 && errno == EINTR) {}
+            while ((w = write(fd, &event, 1)) < 0 && errno == EINTR) {}
             gone = w < 0 && errno == EPIPE;   /* EAGAIN: a wake is already pending */
             close(fd);
         }
@@ -3811,6 +3855,8 @@ static void notify_all(void) {
     }
     if (d) closedir(d);
 }
+
+static void notify_all(void) { notify_fifos('x'); }
 
 static void wake_pending(sqlite3 *db, const char *socket, const char *pane, const char *name, const char *scope);
 static char *tmux_socket(void);
@@ -3904,10 +3950,15 @@ static int terminal_mail(sqlite3 *db, const char *socket, const char *pane, cons
     return finished;
 }
 
+/* A partial hook presentation already gives the recipient a durable lookup.
+ * Keep expired previews available to board and explicit pointers. */
+#define AUTO_PENDING_MAIL "mail.state='pending' AND mail.delivered=0 AND mail.shown<3" \
+                          " AND (mail.staged_turn IS NULL OR mail.staged_full=1)"
+
 static int redeliver_for(sqlite3 *db, const char *pane, const char *name) {
     sqlite3_stmt *check = NULL;
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM mail JOIN posts ON posts.rowid=mail.post WHERE "
-        KB_MAIL_ATTACHED("mail", "?1", "?2", "?3") " AND state='pending' AND delivered=0 AND shown<3 LIMIT 1",
+        KB_MAIL_ATTACHED("mail", "?1", "?2", "?3") " AND " AUTO_PENDING_MAIL " LIMIT 1",
         -1, &check, NULL) != SQLITE_OK) return 1;
     sqlite3_bind_text(check, 1, self_socket, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(check, 2, pane, -1, SQLITE_TRANSIENT);
@@ -3916,7 +3967,7 @@ static int redeliver_for(sqlite3 *db, const char *pane, const char *name) {
     sqlite3_finalize(check);
     if (waiting != SQLITE_ROW) return waiting != SQLITE_DONE;
 
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, pane, &p);
     char *socket = tmux_socket(), quiet[16] = "";
     long long epoch = pane_epoch(pane);
@@ -3929,7 +3980,7 @@ static int redeliver_for(sqlite3 *db, const char *pane, const char *name) {
         json_object *rows = json_object_new_array();
         const char *sql = "SELECT post,posts.text,mail.shown FROM mail JOIN posts ON posts.rowid=mail.post WHERE "
             KB_MAIL_ATTACHED("mail", "?1", "?2", "?3")
-            " AND posts.scope=?4 AND mail.state='pending' AND mail.delivered=0 AND mail.shown<3 ORDER BY post";
+            " AND posts.scope=?4 AND " AUTO_PENDING_MAIL " ORDER BY post";
         if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
             sqlite3_bind_text(st, 1, socket, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 2, pane, -1, SQLITE_TRANSIENT);
@@ -4002,6 +4053,33 @@ static int redeliver_mail(void) {
     return seconds > INT_MAX / 1000 ? INT_MAX : seconds * 1000;
 }
 
+/* Retry accepted answers left by cancelled waiters without probing tmux on idle ticks. */
+static int retry_rescued_replies(void) {
+    char dir[4096], prefix[128];
+    if (!rescue_dir(dir, prefix)) return 0;
+    size_t prefix_len = strlen(prefix);
+    int pending = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *entry; d && (entry = readdir(d));) {
+        if (strncmp(entry->d_name, prefix, prefix_len)) continue;
+        const char *id = entry->d_name + prefix_len;
+        if (strlen(id) != 8 || strspn(id, "0123456789abcdef") != 8) continue;
+        char opt[48];
+        snprintf(opt, sizeof opt, "@cntctr_rescue_%s", id);
+        char *buf = sopt_get(opt), *agent = buf ? strchr(buf, ':') : NULL;
+        if (agent) *agent++ = '\0';
+        if (agent && deliver_buffer(buf, id, agent, 0) < 0) pending = 1;
+        else {
+            char *hint = fmt("%s/%s", dir, entry->d_name);
+            unlink(hint);
+            free(hint);
+        }
+        free(buf);
+    }
+    if (d) closedir(d);
+    return pending;
+}
+
 static void learn_mail_identity(const char *pane, const char *name) {
     if (!*pane || !*name) return;
     pthread_mutex_lock(&mail_mu);
@@ -4026,25 +4104,29 @@ static void learn_mail_identity(const char *pane, const char *name) {
 static void *fifo_watch(void *arg) {
     struct pollfd pf = {(int)(intptr_t)arg, POLLIN, 0};
     char buf[256];
-    int timeout = redeliver_mail();
+    int rescue = 1;
     for (;;) {
+        if (rescue) rescue = retry_rescued_replies();
+        int timeout = redeliver_mail();
+        if (rescue && timeout > 1000) timeout = 1000;
         int ready = poll(&pf, 1, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             return NULL;
         }
-        if (!ready) { timeout = redeliver_mail(); continue; }
+        if (!ready) continue;
         int tools_changed = 0;
         ssize_t n;
-        while ((n = read(pf.fd, buf, sizeof buf)) > 0)
+        while ((n = read(pf.fd, buf, sizeof buf)) > 0) {
             if (memchr(buf, 'x', (size_t)n)) tools_changed = 1;
+            if (memchr(buf, 'r', (size_t)n)) rescue = 1;
+        }
         if (tools_changed) {
         json_object *m = json_object_new_object();
         json_object_object_add(m, "jsonrpc", json_object_new_string("2.0"));
         json_object_object_add(m, "method", json_object_new_string("notifications/tools/list_changed"));
         emit(m);
         }
-        timeout = redeliver_mail();
     }
 }
 
@@ -4102,10 +4184,10 @@ static char *instructions(void) {
     sqlite3 *db = kb(&err);
     free(err);
     if (!db) return strdup(GUIDE);
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_project(db, self_pane, &p);
     int code = code_project_usable(db);
-    char *index = *self_pane ? kb_index(db, p.key, "global", NULL, NULL, 10) : kb_index(db, "global", NULL, NULL, NULL, 10);
+    char *index = *self_pane ? kb_index(db, p.key, "global", NULL, NULL, NULL, 10) : kb_index(db, "global", NULL, NULL, NULL, NULL, 10);
     sqlite3_close(db);
     if (strlen(index) > 4096) {
         index[4096] = '\0';
@@ -4305,7 +4387,7 @@ static int tools_cmd(int argc, char **argv) {
         return 1;
     }
     if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
-    struct project p;
+    struct project p __attribute__((cleanup(free_project))) = {0};
     resolve_cwd(db, cwd, &p);
     const char *scope = p.key;   /* where the announcement goes; NULL: every project */
     int rc = 0, version, from;
@@ -4691,15 +4773,15 @@ static char *tmux_socket(void) {
 /* Store the envelope and routing information before trying either channel. */
 static long long store_mail(sqlite3 *db, const char *socket, const char *pane, const char *name,
                             const char *scope, const char *task, const char *text, int hooked) {
-    struct project p, from;
-    *p.key = *from.key = '\0';
+    struct project p __attribute__((cleanup(free_project))) = {0};
+    struct project from __attribute__((cleanup(free_project))) = {0};
     if (!scope) resolve_project(db, pane, &p);
     if (*caller_pane) resolve_project(db, caller_pane, &from);
     char *body = fmt("for %s (reply id=%s):\n%s", name, task, text);
     long long id = 0;
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
         id = kb_mail_insert(db, scope ? scope : p.key, pane, name, caller_name, task, body, hooked, caller_pane,
-                            from.key, socket ? socket : "");
+                            from.key ? from.key : "", socket ? socket : "");
         if (!id || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
             sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
             id = 0;
@@ -4722,7 +4804,7 @@ static int wake_sec(void) {
     " FROM mail JOIN posts ON posts.rowid=mail.post JOIN hook_sessions h ON h.socket=?1 AND h.pane=?2 WHERE " \
     KB_MAIL_ATTACHED("mail", "?1", "?2", "h.server_start") " AND mail.delivered=0"
 #define SCOPED_WAKE_MAIL WAKE_MAIL " AND posts.scope=?3"
-#define WAKE_ELIGIBLE "mail.state='pending' AND mail.shown<3 AND mail.wake_attempts<3"
+#define WAKE_ELIGIBLE AUTO_PENDING_MAIL " AND mail.wake_attempts<3"
 
 static void bind_wake_owner(sqlite3_stmt *st, const char *socket, const char *pane, const char *scope) {
     sqlite3_bind_text(st, 1, socket, -1, SQLITE_TRANSIENT);
@@ -4995,19 +5077,22 @@ static char *fit_mail(const char *harness, const char *event, enum hook_answer_k
 }
 
 /* The pending mail of `pane` that a hook may present now, oldest first (rows[].text is allocated; caller frees).
- * `own` is the mail whose pointer line this event carries: its presentation was counted when the line was typed. */
-static int pending_rows(sqlite3 *db, const char *socket, const char *pane, long long server_start, const char *skip_turn, struct mrow *rows, int max) {
+ * Expired previews stay available to board and explicit pointers (`own`), not re-attached automatically. */
+static int pending_rows(sqlite3 *db, const char *socket, const char *pane, long long server_start, const char *skip_turn, long long own, struct mrow *rows, int max) {
     sqlite3_stmt *st = NULL;
     int n = 0;
     if (sqlite3_prepare_v2(db, "SELECT mail.post, posts.text, mail.shown FROM mail JOIN posts ON posts.rowid=mail.post "
                                "WHERE " KB_MAIL_ATTACHED("mail", "?5", "?1", "?2")
-                          " AND mail.state='pending' AND mail.delivered=0 AND mail.shown<3 "
-                               "AND (?4 IS NULL OR instr(mail.staged_turn,?4||':') IS NOT 1) ORDER BY mail.post LIMIT ?3", -1, &st, NULL) != SQLITE_OK) return 0;   /* only mail of this pane on this tmux server, stored after the server started */
+                               " AND mail.state='pending' AND mail.delivered=0 AND mail.shown<3"
+                               " AND (mail.post=?6 OR mail.staged_turn IS NULL OR mail.staged_full=1)"
+                               " AND (?4 IS NULL OR instr(mail.staged_turn,?4||':') IS NOT 1) ORDER BY mail.post LIMIT ?3",
+                           -1, &st, NULL) != SQLITE_OK) return 0;   /* only mail of this pane on this tmux server, stored after the server started */
     sqlite3_bind_text(st, 1, pane, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 5, socket, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, 2, server_start);
     sqlite3_bind_int(st, 3, max);
     sqlite3_bind_text(st, 4, skip_turn, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, own);
     while (sqlite3_step(st) == SQLITE_ROW) {
         long long id = sqlite3_column_int64(st, 0);
         char *err = NULL;
@@ -5046,7 +5131,7 @@ static int stage_rows(sqlite3 *db, const char *socket, const char *pane, const s
 static json_object *hook_attach(sqlite3 *db, const char *harness, const char *event, const char *socket,
                                 const char *pane, const struct recorded_hook *record, long long own) {
     struct mrow rows[MAIL_ROWS];
-    int n = pending_rows(db, socket, pane, record->server_start, NULL, rows, MAIL_ROWS), taken = 0;
+    int n = pending_rows(db, socket, pane, record->server_start, NULL, own, rows, MAIL_ROWS), taken = 0;
     char *spill = NULL;
     char *text = n ? fit_mail(harness, event, HOOK_ATTACH, rows, n, NULL, &taken, &spill) : NULL;
     json_object *answer = text ? hook_answer(harness, event, HOOK_ATTACH, text) : NULL;
@@ -5192,7 +5277,7 @@ static char *task_reminder(sqlite3 *db, const struct gate *g, const char *socket
         (*named)++;
     }
     if (!*named) { free(list); return NULL; }
-    struct project proj;
+    struct project proj __attribute__((cleanup(free_project))) = {0};
     resolve_cwd(db, g->path, &proj);
     long long newest = 0;
     int unread = 0;
@@ -5209,7 +5294,8 @@ static char *task_reminder(sqlite3 *db, const struct gate *g, const char *socket
 static void tell_parent(sqlite3 *db, const struct gate *g, const char *socket, const char *pane,
                         const struct recorded_hook *record, const char *reason) {
     if (!*g->parent || !*g->parent_name) return;
-    struct project mine, theirs;
+    struct project mine __attribute__((cleanup(free_project))) = {0};
+    struct project theirs __attribute__((cleanup(free_project))) = {0};
     resolve_cwd(db, g->path, &mine);
     resolve_cwd(db, g->parent_path, &theirs);
     if (!begin_hook_event(db, socket, pane, record)) return;
@@ -5248,7 +5334,7 @@ static json_object *hook_stop(sqlite3 *db, const char *socket, const char *pane,
     int begun = 0;   /* the gate ran: a reminder was given or already had been */
     if (normal && !event->loop && !record->stop_blocked) {
         struct mrow rows[MAIL_ROWS];
-        int n = pending_rows(db, socket, pane, record->server_start, record->token, rows, MAIL_ROWS);
+        int n = pending_rows(db, socket, pane, record->server_start, record->token, 0, rows, MAIL_ROWS);
         int taken = 0, named = 0;
         char *extra = worker ? task_reminder(db, &g, socket, pane, record->server_start, &named) : NULL;
         char *spill = NULL;
@@ -5494,6 +5580,7 @@ static int hook_cmd(int argc, char **argv) {
 
 /* Human-facing task turnaround. This command must never migrate the store. */
 static int stats_cmd(int argc, char **argv) {
+    struct project p __attribute__((cleanup(free_project))) = {0};
     long long since = 0;
     int all = 0;
     for (int i = 2; i < argc; i++) {
@@ -5510,7 +5597,7 @@ static int stats_cmd(int argc, char **argv) {
         fprintf(stderr, "stats: cannot open knowledge store: %s\n", sqlite3_errmsg(db));
         sqlite3_close(db); return 1;
     }
-    struct project p; resolve_project(db, NULL, &p);
+    resolve_project(db, NULL, &p);
     const char *sql =
         "WITH tasks AS (SELECT scope,substr(title,6,8) id,substr(title,instr(title,'→')+1) worker,created "
         "FROM entries WHERE layer='history' AND title LIKE 'task ________ %→%' AND created>=?1 AND (?2 OR scope=?3)), "
@@ -6213,7 +6300,7 @@ static int tool_code_grant(json_object *a, char **res) {
         if (pl.destructive) {
             int allowed = pl.policy && !strcmp(pl.policy, "allow");   /* read in the snapshot's transaction */
             if (!allowed) {
-                struct project p;
+                struct project p __attribute__((cleanup(free_project))) = {0};
                 resolve_project(db, self_pane, &p);
                 char *target = fmt("%s.%s", server, pattern), *qroot = shell_quote(root), *qtarget = shell_quote(target);
                 char *cmd = fmt("cd %s && cntctr code grant %s allow", qroot, qtarget);

@@ -238,8 +238,6 @@ fail:
     return NULL;
 }
 
-sqlite3 *kb_open(const char *path, char **err) { return kb_open_timeout(path, err, 5000); }
-
 int kb_put(sqlite3 *db, const struct kb_entry *e, char id[64]) {
     char *machine = kb_meta_get(db, "machine");
     struct timeval tv;
@@ -309,19 +307,33 @@ static char *lines(sqlite3_stmt *st) {
     return out;
 }
 
-char *kb_index(sqlite3 *db, const char *s1, const char *s2, const char *layer, const char *since, int limit) {
+char *kb_index(sqlite3 *db, const char *s1, const char *s2, const char *layer, const char *since, const char *after, int limit) {
+    sqlite3_int64 cursor = 0;
+    if (after && *after) {
+        sqlite3_stmt *anchor = prep(db, "SELECT rowid FROM entries WHERE id=?1 AND layer='history' AND scope IN (?2, ?3)");
+        sqlite3_bind_text(anchor, 1, after, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(anchor, 2, s1, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(anchor, 3, s2, -1, SQLITE_TRANSIENT);
+        int found = sqlite3_step(anchor) == SQLITE_ROW;
+        if (found) cursor = sqlite3_column_int64(anchor, 0);
+        sqlite3_finalize(anchor);
+        if (!found) return NULL;
+    }
     sqlite3_stmt *st = prep(db,
         "SELECT id, layer, title, summary FROM entries"
         " WHERE superseded_by IS NULL AND scope IN (?1, ?2)"
         " AND (layer = ?3 OR (?3 IS NULL AND layer != 'history'))"
         " AND (?5 IS NULL OR created >= CAST(strftime('%s', ?5) AS INTEGER))"
-        " ORDER BY scope = ?1 DESC, CASE layer WHEN 'insight' THEN 0 WHEN 'skill' THEN 1 WHEN 'doc' THEN 2 ELSE 3 END,"
+        " AND (?6 IS NULL OR rowid > ?6)"
+        " ORDER BY CASE WHEN ?6 IS NOT NULL THEN rowid END, scope = ?1 DESC,"
+        " CASE layer WHEN 'insight' THEN 0 WHEN 'skill' THEN 1 WHEN 'doc' THEN 2 ELSE 3 END,"
         " updated DESC, rowid DESC LIMIT ?4");
     sqlite3_bind_text(st, 1, s1, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, s2, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 3, layer, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 4, limit);
     sqlite3_bind_text(st, 5, since, -1, SQLITE_TRANSIENT);
+    if (after) sqlite3_bind_int64(st, 6, cursor);
     return lines(st);
 }
 
@@ -387,7 +399,14 @@ void kb_set_mem(sqlite3 *db, const char *id, long long mem_id) {
 }
 
 char *kb_meta_get(sqlite3 *db, const char *k) { return text1(db, "SELECT v FROM meta WHERE k = ?1", k); }
-void kb_meta_set(sqlite3 *db, const char *k, const char *v) { exec2(db, "INSERT OR REPLACE INTO meta VALUES (?1, ?2)", k, v); }
+int kb_distill_checkpoint(sqlite3 *db, const char *scope, const char *id) {
+    return exec2(db,
+        "INSERT INTO meta(k,v) SELECT 'last_distill:'||?1, id FROM entries"
+        " WHERE id=?2 AND scope=?1 AND layer='history' AND superseded_by IS NULL"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+        " WHERE (SELECT rowid FROM entries WHERE id=excluded.v)"
+        " >= coalesce((SELECT rowid FROM entries WHERE id=meta.v), 0)", scope, id);
+}
 char *kb_project_get(sqlite3 *db, const char *root) { return text1(db, "SELECT key FROM projects WHERE root = ?1", root); }
 
 void kb_project_set(sqlite3 *db, const char *root, const char *key) {
@@ -477,7 +496,7 @@ int kb_mail_reconcile(sqlite3 *db, time_t now, int wake_sec) {
     int rc = own ? sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) : SQLITE_OK;
     if (rc != SQLITE_OK) return rc;
     sqlite3_stmt *st = prep(db, "UPDATE mail SET state='pending',lease_until=0"
-        " WHERE delivered=0 AND state='staged' AND shown<3 AND lease_until<?1");
+                                  " WHERE delivered=0 AND state='staged' AND shown<3 AND lease_until<?1");
     sqlite3_bind_int64(st, 1, now);
     rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -568,6 +587,7 @@ char *kb_board_mail(sqlite3 *db, const char *scope, const char *me, const char *
 /* ---- fleet tools ---- */
 
 void kb_tool_free(struct kb_tool *t) {
+    free(t->project);
     free(t->description);
     free(t->input_schema);
     free(t->script);
@@ -611,7 +631,7 @@ static int tool_row(sqlite3 *db, const char *where, const char *project, const c
     if (who) sqlite3_bind_text(st, 3, who, -1, SQLITE_TRANSIENT);
     int found = sqlite3_step(st) == SQLITE_ROW;
     if (found) {
-        snprintf(t->project, sizeof t->project, "%s", col(st, 0));
+        t->project = strdup(col(st, 0));
         snprintf(t->name, sizeof t->name, "%s", col(st, 1));
         snprintf(t->status, sizeof t->status, "%s", col(st, 2));
         snprintf(t->interpreter, sizeof t->interpreter, "%s", col(st, 3));
@@ -753,19 +773,6 @@ int kb_tool_save_draft(sqlite3 *db, const char *project, const char *author, con
     char *old;
     return kb_tool_define(db, project, author, author_model, name, description, schema, interpreter, script, net,
                           timeout, 0, &v, &old);
-}
-
-int kb_tool_publish(sqlite3 *db, const char *project, const char *author, const char *name, int *version, char **superseded) {
-    *version = 0;
-    *superseded = NULL;
-    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
-    int rc = publish_in(db, project, author, name, version, superseded);
-    if (sqlite3_exec(db, rc == 0 ? "COMMIT" : "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK) rc = -1;
-    if (rc != 0) {
-        free(*superseded);
-        *superseded = NULL;
-    }
-    return rc;
 }
 
 int kb_tool_bind(sqlite3 *db, const char *project, const char *name, int version,

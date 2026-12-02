@@ -74,8 +74,28 @@ static void add(const char *name, struct counts c, int sign) {
     m->c.in+=sign*c.in; m->c.read+=sign*c.read; m->c.write+=sign*c.write; m->c.out+=sign*c.out; m->c.denominator+=sign*c.denominator;
 }
 static int recent(json_object *o) {
-    const char *s=str(o,"timestamp"); struct tm tm={0};
-    return !*s || !strptime(s,"%Y-%m-%dT%H:%M:%S",&tm) || timegm(&tm)>=cutoff;
+    const char *s=str(o,"timestamp");
+    struct tm tm={0};
+    const char *end=strptime(s,"%Y-%m-%dT%H:%M:%S",&tm);
+    if (!end || end-s!=19) return 0;
+    time_t utc=timegm(&tm);
+    char normalized[20];
+    if (strftime(normalized,sizeof normalized,"%Y-%m-%dT%H:%M:%S",&tm)!=19 ||
+        strncmp(normalized,s,19)) return 0;
+    if (*end=='.') {
+        if (!isdigit((unsigned char)*++end)) return 0;
+        while (isdigit((unsigned char)*end)) end++;
+    }
+    if (!strcmp(end,"Z")) return utc>=cutoff;
+    if (*end!='+' && *end!='-') return 0;
+    int sign=*end++=='+' ? 1 : -1;
+    size_t len=strlen(end);
+    if ((len!=4 && (len!=5 || end[2]!=':')) ||
+        !isdigit((unsigned char)end[0]) || !isdigit((unsigned char)end[1]) ||
+        !isdigit((unsigned char)end[len-2]) || !isdigit((unsigned char)end[len-1])) return 0;
+    int hours=10*(end[0]-'0')+end[1]-'0', minutes=10*(end[len-2]-'0')+end[len-1]-'0';
+    if (hours>23 || minutes>59) return 0;
+    return utc-sign*(hours*3600+minutes*60)>=cutoff;
 }
 static void claude(const char *path) {
     FILE *f=fopen(path,"r"); if (!f) return;
@@ -97,9 +117,15 @@ static void claude(const char *path) {
     }
     free(line); fclose(f);
 }
+static long long token_delta(long long value, long long previous) {
+    if (value <= 0) return 0;
+    return previous < 0 || value < previous ? value : value - previous;
+}
+
 static void codex(const char *path) {
     FILE *f=fopen(path,"r"); if (!f) return;
-    char *line=NULL; size_t cap=0; char cwd[PATH_MAX]="", model[256]=""; struct counts c={0}, baseline={0}; int got=0;
+    char *line=NULL; size_t cap=0; char cwd[PATH_MAX]="", model[256]="";
+    struct counts previous={0};
     while (getline(&line,&cap,f)>0) {
         json_object *o=json_tokener_parse(line); if (!o) continue;
         const char *type=str(o,"type"); json_object *p=field(o,"payload");
@@ -109,15 +135,21 @@ static void codex(const char *path) {
         } else if (!strcmp(type,"event_msg") && !strcmp(str(p,"type"),"token_count")) {
             json_object *u=field(field(p,"info"),"total_token_usage");
             if (u) {
-                struct counts value={num(u,"input_tokens"),num(u,"cached_input_tokens"),num(u,"cache_write_input_tokens"),num(u,"output_tokens"),num(u,"input_tokens")};
-                if (recent(o)) { c=value; got=1; } else baseline=value;
+                struct counts value={num(u,"input_tokens"),num(u,"cached_input_tokens"),num(u,"cache_write_input_tokens"),num(u,"output_tokens"),0};
+                if (recent(o) && in_project(cwd)) {
+                    /* These counters are one cumulative snapshot. A reset starts a new baseline. */
+                    if (value.in<previous.in || value.read<previous.read ||
+                        value.write<previous.write || value.out<previous.out)
+                        previous=(struct counts){0};
+                    struct counts delta={token_delta(value.in,previous.in),token_delta(value.read,previous.read),
+                        token_delta(value.write,previous.write),token_delta(value.out,previous.out),0};
+                    delta.denominator=delta.in;
+                    if (delta.in || delta.read || delta.write || delta.out) add(model,delta,1);
+                }
+                previous=value;
             }
         }
         json_object_put(o);
-    }
-    if (got && in_project(cwd)) {
-        c.in-=baseline.in; c.read-=baseline.read; c.write-=baseline.write; c.out-=baseline.out; c.denominator-=baseline.denominator;
-        add(model,c,1);
     }
     free(line); fclose(f);
 }
@@ -168,6 +200,17 @@ int usage_cmd(int argc, char **argv, const char *cwd) {
     }
     puts("agy: not counted"); free(cp); free(xp);
     for (size_t i=0;i<project_count;i++) free(projects[i]);
+    project_count=0;
+    while (models) {
+        struct model *next=models->next;
+        free(models->name); free(models);
+        models=next;
+    }
+    while (seen) {
+        struct seen *next=seen->next;
+        free(seen->id); free(seen->model); free(seen);
+        seen=next;
+    }
     return 0;
  bad: fprintf(stderr,"usage: cntctr usage [--since hours]\n"); return 2;
 }

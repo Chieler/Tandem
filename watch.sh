@@ -26,7 +26,9 @@ frame() {
     q "SELECT datetime(created, 'unixepoch', 'localtime'), title || ' — ' || $(printf "$short" summary) FROM entries
        WHERE layer = 'history' ORDER BY rowid DESC LIMIT 8"
     printf '\n== librarian ==\n'
-    q "SELECT 'last distill ' || substr(k, 14) || ': ' || datetime(v, 'localtime') FROM meta WHERE k LIKE 'last_distill:%'"
+    q "SELECT 'last distill ' || substr(k, 14) || ': ' ||
+       coalesce(datetime(entries.created, 'unixepoch', 'localtime'), datetime(v, 'localtime'), v)
+       FROM meta LEFT JOIN entries ON entries.id=meta.v WHERE k LIKE 'last_distill:%'"
     q "SELECT 'entries: ' || group_concat(layer || ' ' || n, ', ') FROM
        (SELECT layer, count(*) n FROM entries WHERE superseded_by IS NULL GROUP BY layer)"
 }
