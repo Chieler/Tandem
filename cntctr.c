@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #else
 #include <mach-o/dyld.h>
+#include <spawn.h>
 #endif
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -135,9 +136,25 @@ static int cloexec_pipe(int p[2]) {
     return 0;
 }
 
-/* Fork and exec argv with stdin from `in` and stdout+stderr to `out` (-1 means
- * /dev/null). No shell is involved. Caller holds fork_mu. */
+/* Launch argv with stdin from in and stdout+stderr to out (-1 means /dev/null).
+ * Caller holds fork_mu through launch to protect the close-on-exec pipes. */
 static pid_t start(const char **argv, int in, int out) {
+#ifdef __APPLE__
+    /* Avoid copying the process for each tmux, git, and other subprocess call. */
+    extern char **environ;
+    if (in > STDERR_FILENO && out > STDERR_FILENO) {
+        posix_spawn_file_actions_t actions;
+        if (posix_spawn_file_actions_init(&actions) == 0) {
+            pid_t child;
+            int rc = posix_spawn_file_actions_adddup2(&actions, in, STDIN_FILENO);
+            if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, out, STDOUT_FILENO);
+            if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, out, STDERR_FILENO);
+            if (!rc) rc = posix_spawnp(&child, argv[0], &actions, NULL, (char *const *)argv, environ);
+            posix_spawn_file_actions_destroy(&actions);
+            if (!rc) return child;
+        }
+    }
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         int null = (in < 0 || out < 0) ? open("/dev/null", O_RDWR) : -1;
