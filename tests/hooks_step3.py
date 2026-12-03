@@ -211,9 +211,9 @@ shutil.copy2(binary, other)
 r = subprocess.run([other, 'hooks', 'install', 'claude'], env=env_for(home), capture_output=True, text=True, timeout=20)
 check('U28 binary not named cntctr is refused', r.returncode != 0 and not (home / HARNESS['claude'][0]).exists())
 
-# versioned binary cntctr-0.6.0 works for install/status/remove and interoperates with unversioned cntctr
+# versioned binary cntctr-0.6.1 works for install/status/remove and interoperates with unversioned cntctr
 home, exe = new_home()
-vexe = home / 'bin' / 'cntctr-0.6.0'
+vexe = home / 'bin' / 'cntctr-0.6.1'
 shutil.copy2(binary, vexe)
 r = run(home, str(vexe), 'install', 'claude')
 check('U28 versioned binary install exits 0', r.returncode == 0)

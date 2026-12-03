@@ -48,8 +48,8 @@ The one exception is [code mode](#code-mode), which is off by default and starts
 
 ```sh
 make
-cp cntctr ~/.local/bin/cntctr-0.6.0
-claude mcp add -s user cntctr -- ~/.local/bin/cntctr-0.6.0
+cp cntctr ~/.local/bin/cntctr-0.6.1
+claude mcp add -s user cntctr -- ~/.local/bin/cntctr-0.6.1
 ```
 
 Start tmux, run `claude` inside it, and ask:
@@ -100,13 +100,13 @@ See [Requirements](#requirements) and [Install](#install) for Codex, agy and tim
 
 Copy the build to a versioned path, so rebuilding in the repo never swaps the binary under running agents:
 
-    cp cntctr ~/.local/bin/cntctr-0.6.0
+    cp cntctr ~/.local/bin/cntctr-0.6.1
 
 Register that path once for each harness:
 
-    claude mcp add -s user cntctr -- ~/.local/bin/cntctr-0.6.0
-    codex mcp add cntctr -- ~/.local/bin/cntctr-0.6.0
-    agy mcp add cntctr ~/.local/bin/cntctr-0.6.0
+    claude mcp add -s user cntctr -- ~/.local/bin/cntctr-0.6.1
+    codex mcp add cntctr -- ~/.local/bin/cntctr-0.6.1
+    agy mcp add cntctr ~/.local/bin/cntctr-0.6.1
 
 To upgrade or roll back, point the same entries at another version and restart the agents. Release tags (`v0.1.0`, ...) rebuild any old version.
 
@@ -136,7 +136,7 @@ never reuse a published bundle version, including for a skill-only release.
 Run from the checkout:
 
 ```sh
-version=0.6.0
+version=0.6.1
 base="$HOME/.local/share/cntctr/skills"
 mkdir -p "$base"
 mkdir "$base/$version" || { echo "Bundle exists or cannot be created" >&2; exit 1; }
@@ -154,7 +154,7 @@ change these destinations while the commands run.
 
 ```sh
 base="$HOME/.local/share/cntctr/skills"
-version=0.6.0
+version=0.6.1
 agy="$HOME/.gemini/antigravity-cli/skills"
 for name in council sol-loop; do
   test -f "$base/$version/$name/SKILL.md" || exit 1
@@ -195,7 +195,7 @@ restore a consistent set manually before retrying.
 
 ```sh
 old=0.5.5
-version=0.6.0
+version=0.6.1
 base="$HOME/.local/share/cntctr/skills"
 agy="$HOME/.gemini/antigravity-cli/skills"
 for name in council sol-loop; do
@@ -448,7 +448,7 @@ The code tools show only where they work, so a project that doesn't use code mod
 
 ### Rollout
 
-Code mode adds tables to `kb.db` and moves the schema version from 8 to 9. The first cntctr that opens the database after you install the new build migrates it, and older builds then refuse the newer schema. **After installing, restart all running sessions** (Claude Code, Codex, agy) so every cntctr process is the new build. Test binaries refuse to open your real database: run any hand-built binary with `CNTCTR_DB=<tmp>/kb.db`.
+Code mode adds tables to `kb.db` and moves the schema version from 8 to 9; 0.6.1 moves it to 12 (notice-queued mail, idle tracking). The first cntctr that opens the database after you install the new build migrates it, and older builds then refuse the newer schema. **After installing, restart all running sessions** (Claude Code, Codex, agy) so every cntctr process is the new build. Test binaries refuse to open your real database: run any hand-built binary with `CNTCTR_DB=<tmp>/kb.db`.
 
 ### Threat model
 
